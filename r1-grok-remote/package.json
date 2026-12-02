@@ -1,0 +1,16 @@
+{
+  "name": "r1-grok-remote",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Rabbit R1 Creation: one-touch remote that wakes a Grok Bot webhook routine through a Cloudflare Worker proxy.",
+  "scripts": {
+    "check": "node --check src/worker.js && node --check dist/app.mjs && node --check scripts/make-qr.mjs",
+    "test": "node --test tests/worker.test.mjs",
+    "dev": "wrangler dev --port 8792",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

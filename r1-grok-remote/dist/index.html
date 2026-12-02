@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=240, height=282, initial-scale=1.0, user-scalable=no">
+  <title>Grok Bot 리모컨</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app">
+    <header>
+      <span class="brand">GROK BOT</span>
+      <span id="conn" class="dot" aria-hidden="true"></span>
+      <button id="ping" class="mini" type="button" aria-label="연결 테스트">핑</button>
+      <button id="gear" class="mini" type="button" aria-label="PIN 설정">⚙</button>
+    </header>
+
+    <section id="cards" aria-label="동작 선택">
+      <button class="card" type="button" data-action="voice">
+        <span class="ico" aria-hidden="true">🎤</span>
+        <span class="txt"><b>자유 음성 지시</b><small>길게 눌러 말하기</small></span>
+      </button>
+      <button class="card" type="button" data-action="briefing">
+        <span class="ico" aria-hidden="true">📅</span>
+        <span class="txt"><b>오늘 일정·메일 브리핑</b><small>한 번 눌러 요청</small></span>
+      </button>
+      <button class="card" type="button" data-action="check">
+        <span class="ico" aria-hidden="true">🏠</span>
+        <span class="txt"><b>새 매물·이벤트 체크</b><small>한 번 눌러 요청</small></span>
+      </button>
+    </section>
+
+    <footer id="status" role="status" aria-live="polite" data-state="idle">연결 확인 중…</footer>
+
+    <div id="textModal" class="modal" hidden>
+      <label for="textInput">그록 봇에게 지시</label>
+      <textarea id="textInput" maxlength="500" placeholder="지시할 내용을 입력하세요"></textarea>
+      <div class="row">
+        <button id="textCancel" type="button">취소</button>
+        <button id="textSend" type="button" class="primary">전송</button>
+      </div>
+    </div>
+
+    <div id="pinModal" class="modal" hidden>
+      <label for="pinInput">리모컨 PIN</label>
+      <input id="pinInput" type="password" autocomplete="off" maxlength="64" placeholder="Worker에 설정한 PIN">
+      <div class="row">
+        <button id="pinClear" type="button">삭제</button>
+        <button id="pinCancel" type="button">취소</button>
+        <button id="pinSave" type="button" class="primary">저장</button>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="app.mjs"></script>
+</body>
+</html>
