@@ -1,27 +1,38 @@
-// Grok Bot remote for rabbit r1 (240x282).
+// Team Kangrok voice call for rabbit r1 (240×282).
 // R1 WebView rules followed here:
 //  - no touchstart + preventDefault (crashes the WebView after ~3s); only click/pointer/key events
 //  - no AbortSignal.timeout(); manual AbortController + setTimeout
 //  - window.creationStorage is injected late: retry 5 x 100ms, IndexedDB backup
+//
+// Speaking: play audioBase64 through <audio>, then WebAudio if that play() fails.
+// Without audio, speak the reply with speechSynthesis (ko-KR). PluginMessageHandler
+// in this repo (and the creations SDK) only exposes postMessage. A direct speak()
+// method is used when the device provides one. The SDK envelope
+// { useLLM, wantsR1Response: true } speaks an LLM paraphrase through the r1
+// speaker, so it is only a last resort when speechSynthesis is missing.
+import { SPEAKERS, resolveSpeaker, avatarSvg } from './speakers.mjs';
+
 const $ = id => document.getElementById(id);
-const cards = [...document.querySelectorAll('.card')];
 const statusEl = $('status');
 const connEl = $('conn');
+const player = $('player');
 
-const ACTIONS = {
-  voice: { label: '자유 음성 지시' },
-  briefing: { label: '일정·메일 브리핑', text: '오늘 일정과 중요 이메일 브리핑해줘' },
-  check: { label: '매물·이벤트 체크', text: '경기 광주 새 매물·경매와 오늘 참여 가능한 이벤트 체크해줘' },
-};
-const ORDER = ['voice', 'briefing', 'check'];
 const REQUEST_TIMEOUT_MS = 15000;
 const VOICE_MAX_MS = 30000;
 const VOICE_FINAL_MS = 8000;
+const POLL_INTERVAL_MS = 1200;
+const POLL_TIMEOUT_MS = 90000;
 
-let selected = 0;
 let busy = false;
 let pin = '';
 let statusTimer = null;
+let lastText = '';
+let currentReply = null;
+let pollGen = 0;
+let speakGen = 0;
+let audioCtx = null;
+let audioNode = null;
+let audioUrl = '';
 
 /* ---------- status bar ---------- */
 function setStatus(text, state = 'idle', autoResetMs = 0) {
@@ -30,20 +41,15 @@ function setStatus(text, state = 'idle', autoResetMs = 0) {
   statusEl.dataset.state = state;
   if (autoResetMs) statusTimer = setTimeout(() => setStatus(readyText(), 'idle'), autoResetMs);
 }
-let readyMessage = '휠로 선택 · 버튼으로 실행';
+let readyMessage = '길게 눌러 팀강록 호출';
 const readyText = () => readyMessage;
+function setConn(kind) { connEl.className = `dot ${kind || ''}`; }
 
-/* ---------- selection ---------- */
-function render() {
-  cards.forEach((card, i) => card.classList.toggle('selected', i === selected));
+function showView(name) {
+  $('idleView').hidden = name !== 'idle';
+  $('waitView').hidden = name !== 'wait';
+  $('replyView').hidden = name !== 'reply';
 }
-function select(i) {
-  selected = Math.max(0, Math.min(ORDER.length - 1, i));
-  render();
-}
-cards.forEach((card, i) => {
-  card.addEventListener('click', () => { select(i); activate(ORDER[i]); });
-});
 
 /* ---------- storage: creationStorage.secure + IndexedDB backup ---------- */
 const PIN_KEY = 'remote_pin';
@@ -132,29 +138,340 @@ async function api(path, { method = 'GET', body } = {}) {
 const ERROR_TEXT = {
   pin_required: 'PIN이 필요해요 · ⚙에서 입력',
   pin_invalid: 'PIN이 틀렸어요 · ⚙에서 다시 입력',
-  webhook_not_configured: '서버에 웹훅 시크릿이 없어요 (README 참고)',
+  webhook_not_configured: '서버에 웹훅 시크릿이 없어요',
   webhook_url_missing: '서버에 웹훅 주소가 없어요',
   upstream_timeout: '그록 봇 응답 시간 초과 · 다시 시도',
   upstream_rejected: '그록 웹훅 인증 실패 · 시크릿 확인',
   upstream_unreachable: '그록 서버에 연결하지 못했어요',
   invalid_action: '알 수 없는 동작이에요',
   body_too_large: '내용이 너무 길어요',
+  empty_text: '말할 내용이 없어요',
 };
 
-async function send(action, text) {
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/* ---------- audio unlock + playback ---------- */
+function unlockAudio() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      if (!audioCtx) audioCtx = new Ctx();
+      const resume = audioCtx.resume?.();
+      if (resume && typeof resume.catch === 'function') resume.catch(() => {});
+      const buffer = audioCtx.createBuffer(1, 1, 22050);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(audioCtx.destination);
+      src.start(0);
+    }
+  } catch { /* WebAudio is optional */ }
+  try {
+    if (!player.dataset.unlocked) {
+      player.muted = true;
+      player.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+      const played = player.play();
+      const finish = () => {
+        try { player.pause(); } catch { /* ignore */ }
+        player.muted = false;
+        player.dataset.unlocked = '1';
+      };
+      if (played && typeof played.then === 'function') played.then(finish, finish);
+      else finish();
+    }
+  } catch { /* replay button is the gesture fallback */ }
+  try {
+    const synth = window.speechSynthesis;
+    if (synth && typeof window.SpeechSynthesisUtterance === 'function' && !player.dataset.speechUnlocked) {
+      const primer = new SpeechSynthesisUtterance(' ');
+      primer.lang = 'ko-KR';
+      primer.volume = 0;
+      synth.speak(primer);
+      player.dataset.speechUnlocked = '1';
+    }
+  } catch { /* synthesis may be missing on device */ }
+}
+
+function setSpeaking(on) {
+  $('avatar').classList.toggle('is-speaking', on);
+  $('replyView').classList.toggle('reply-speaking', on);
+  $('replyView').style.setProperty('--speak', $('avatar').style.getPropertyValue('--speak') || '#FE5000');
+}
+
+function stopAudioGraph() {
+  try {
+    player.onended = null;
+    player.onerror = null;
+    player.pause();
+  } catch { /* ignore */ }
+  try { if (audioNode) { audioNode.onended = null; audioNode.stop(); } } catch { /* already stopped */ }
+  audioNode = null;
+  if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = ''; }
+  try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
+}
+
+function stopSpeaking() {
+  speakGen += 1;
+  stopAudioGraph();
+  setSpeaking(false);
+}
+
+function bytesFromBase64(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function playElement(bytes, mime, token) {
+  return new Promise((resolve, reject) => {
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    audioUrl = URL.createObjectURL(new Blob([bytes], { type: mime || 'audio/mpeg' }));
+    player.muted = false;
+    player.src = audioUrl;
+    const finish = ok => {
+      player.onended = null;
+      player.onerror = null;
+      if (token !== speakGen) resolve(false);
+      else if (ok) resolve(true);
+      else reject(new Error('audio'));
+    };
+    player.onended = () => finish(true);
+    player.onerror = () => finish(false);
+    const played = player.play();
+    if (played && typeof played.catch === 'function') played.catch(() => finish(false));
+  });
+}
+
+async function playWebAudio(bytes, token) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return false;
+  if (!audioCtx) audioCtx = new Ctx();
+  if (audioCtx.state === 'suspended' && audioCtx.resume) await audioCtx.resume();
+  const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const buffer = await audioCtx.decodeAudioData(copy);
+  if (token !== speakGen) return false;
+  const src = audioCtx.createBufferSource();
+  audioNode = src;
+  src.buffer = buffer;
+  src.connect(audioCtx.destination);
+  await new Promise(resolve => {
+    src.onended = resolve;
+    src.start(0);
+  });
+  return token === speakGen;
+}
+
+// Direct speak() is not in the public creations SDK. postMessage + wantsR1Response
+// is the documented r1 speaker path, but it speaks the device LLM, not this reply.
+function tryNativeSpeak(text) {
+  const handler = window.PluginMessageHandler;
+  if (!handler) return false;
+  try {
+    if (typeof handler.speak === 'function') {
+      handler.speak(text);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function trySdkSpeak(text) {
+  const handler = window.PluginMessageHandler;
+  if (!handler || typeof handler.postMessage !== 'function') return false;
+  if (window.speechSynthesis && typeof window.speechSynthesis.speak === 'function' && typeof window.SpeechSynthesisUtterance === 'function') return false;
+  try {
+    handler.postMessage(JSON.stringify({
+      message: text,
+      useLLM: true,
+      wantsR1Response: true,
+      wantsJournalEntry: false,
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function speakSynthesis(text, token) {
+  return new Promise(resolve => {
+    const synth = window.speechSynthesis;
+    if (!synth || typeof synth.speak !== 'function' || typeof window.SpeechSynthesisUtterance !== 'function') {
+      resolve(false);
+      return;
+    }
+    try {
+      synth.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'ko-KR';
+      utter.onend = () => resolve(token === speakGen);
+      utter.onerror = () => resolve(false);
+      synth.speak(utter);
+      if (typeof synth.resume === 'function') synth.resume();
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function estimateSpeechMs(text) {
+  return Math.min(20000, Math.max(1200, String(text || '').length * 90));
+}
+
+async function speakReply(reply) {
+  const token = ++speakGen;
+  stopAudioGraph();
+  speakGen = token;
+  setSpeaking(true);
+  const text = String(reply?.text || '').trim();
+  try {
+    if (reply?.audioBase64) {
+      let bytes = null;
+      try { bytes = bytesFromBase64(reply.audioBase64); } catch { bytes = null; }
+      if (bytes) {
+        try {
+          const played = await playElement(bytes, reply.audioMime, token);
+          if (token !== speakGen) return;
+          if (played) return;
+        } catch { /* WebAudio below */ }
+        if (token !== speakGen) return;
+        try {
+          const played = await playWebAudio(bytes, token);
+          if (token !== speakGen) return;
+          if (played) return;
+        } catch { /* spoken fallback below */ }
+      }
+    }
+    if (!text || token !== speakGen) return;
+    let native = false;
+    try { native = tryNativeSpeak(text); } catch { native = false; }
+    if (native) {
+      await sleep(estimateSpeechMs(text));
+      return;
+    }
+    const spoken = await speakSynthesis(text, token);
+    if (token !== speakGen) return;
+    if (spoken) return;
+    let sdk = false;
+    try { sdk = trySdkSpeak(text); } catch { sdk = false; }
+    if (sdk) await sleep(estimateSpeechMs(text));
+    else setStatus('소리로 재생하지 못했어요 · 다시 듣기', 'warn', 8000);
+  } finally {
+    if (token === speakGen) setSpeaking(false);
+  }
+}
+
+/* ---------- reply screen ---------- */
+function showReply(reply) {
+  currentReply = reply;
+  const key = resolveSpeaker(reply.speaker, reply.speakerName);
+  const spec = SPEAKERS[key];
+  const avatar = $('avatar');
+  avatar.dataset.speaker = key;
+  avatar.style.setProperty('--speak', spec.color);
+  avatar.innerHTML = avatarSvg(key);
+  $('speakerName').textContent = spec.name;
+  const badge = $('speakerBadge');
+  badge.textContent = spec.badge;
+  badge.style.background = spec.color;
+  $('replyView').style.setProperty('--speak', spec.color);
+  $('replyText').textContent = reply.text || '';
+  $('replyText').scrollTop = 0;
+  showView('reply');
+  setStatus('휠로 본문 이동 · 길게 눌러 다시 말하기', 'ok');
+}
+
+function showWait(message, timedOut = false) {
+  showView('wait');
+  $('waitText').textContent = message;
+  $('waitRetry').hidden = !timedOut;
+  $('waitCancel').textContent = timedOut ? '닫기' : '취소';
+}
+
+function stopPoll() { pollGen += 1; }
+
+async function pollReply(requestId) {
+  const gen = ++pollGen;
+  const started = Date.now();
+  let failures = 0;
+  showWait('팀강록이 답변 중...');
+  setStatus('팀강록이 답변 중...', 'sending');
+  while (gen === pollGen) {
+    if (Date.now() - started > POLL_TIMEOUT_MS) {
+      if (gen !== pollGen) return;
+      showWait('답변 대기 시간이 지났어요', true);
+      setStatus('답변이 늦어져요 · 다시 요청하거나 닫으세요', 'warn');
+      return;
+    }
+    try {
+      const { data } = await api('/api/reply?id=' + encodeURIComponent(requestId));
+      if (gen !== pollGen) return;
+      failures = 0;
+      if (data && data.ok && data.status === 'ready' && data.reply) {
+        showReply(data.reply);
+        void speakReply(data.reply);
+        return;
+      }
+    } catch {
+      if (gen !== pollGen) return;
+      failures += 1;
+      if (failures >= 3) setStatus('연결이 불안정해요 · 다시 확인 중', 'warn');
+    }
+    await sleep(POLL_INTERVAL_MS);
+    if (gen !== pollGen) return;
+  }
+}
+
+async function sendVoice(text) {
+  const spoken = String(text || '').trim();
+  if (!spoken || busy) return;
+  lastText = spoken;
+  busy = true;
+  stopPoll();
+  stopSpeaking();
+  showWait('팀강록이 답변 중...');
+  setStatus('전송 중…', 'sending');
+  try {
+    const requestId = (globalThis.crypto && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : '';
+    const { data } = await api('/api/trigger', { method: 'POST', body: { action: 'voice', text: spoken, requestId } });
+    if (!data.ok) {
+      const message = ERROR_TEXT[data.error] || `전송 실패: ${data.error || '알 수 없음'}`;
+      setConn('err');
+      showView('idle');
+      setStatus(message, 'err', 10000);
+      if (data.error === 'pin_required' || data.error === 'pin_invalid') openPin();
+      return;
+    }
+    setConn('ok');
+    const id = data.requestId || requestId;
+    if (!id) {
+      showView('idle');
+      setStatus('요청 번호를 받지 못했어요', 'err', 8000);
+      return;
+    }
+    pollReply(id);
+  } catch (error) {
+    setConn('err');
+    showView('idle');
+    setStatus(error && error.name === 'AbortError' ? '응답 시간 초과 · 네트워크 확인' : '네트워크 오류 · Wi-Fi 확인', 'err', 10000);
+  } finally {
+    busy = false;
+  }
+}
+
+async function sendPing() {
   if (busy) return;
   busy = true;
   setStatus('전송 중…', 'sending');
   try {
-    const { data } = await api('/api/trigger', { method: 'POST', body: { action, text } });
-    if (data.ok) {
-      setConn('ok');
-      if (action === 'ping') setStatus('연결 정상 ✓ (그록 봇은 호출 안 함)', 'ok', 6000);
-      else setStatus('전송 완료 ✓ 그록 봇 채팅 확인', 'ok', 8000);
-    } else {
-      const message = ERROR_TEXT[data.error] || `전송 실패: ${data.error || '알 수 없음'}`;
+    const { data } = await api('/api/trigger', { method: 'POST', body: { action: 'ping', text: 'ping' } });
+    if (data.ok) { setConn('ok'); setStatus('연결 정상 ✓ (그록 봇은 호출 안 함)', 'ok', 6000); }
+    else {
       setConn('err');
-      setStatus(message, 'err', 10000);
+      setStatus(ERROR_TEXT[data.error] || `전송 실패: ${data.error || '알 수 없음'}`, 'err', 10000);
       if (data.error === 'pin_required' || data.error === 'pin_invalid') openPin();
     }
   } catch (error) {
@@ -165,16 +482,14 @@ async function send(action, text) {
   }
 }
 
-function setConn(kind) { connEl.className = `dot ${kind || ''}`; }
-
 async function checkHealth() {
   try {
     const { data } = await api('/api/health');
     if (!data.ok) throw new Error('health');
-    if (!data.webhookConfigured) { setConn('warn'); readyMessage = '서버 시크릿 미설정 (README 참고)'; setStatus(readyMessage, 'warn'); return; }
+    if (!data.webhookConfigured) { setConn('warn'); readyMessage = '서버 시크릿 미설정'; setStatus(readyMessage, 'warn'); return; }
     if (data.pinRequired && !pin) { setConn('warn'); readyMessage = 'PIN 필요 · ⚙에서 입력'; setStatus(readyMessage, 'warn'); return; }
     setConn('ok');
-    readyMessage = '휠로 선택 · 버튼으로 실행';
+    readyMessage = '길게 눌러 팀강록 호출';
     setStatus(readyMessage, 'idle');
   } catch {
     setConn('err');
@@ -211,10 +526,11 @@ function closePin() {
 
 $('textCancel').addEventListener('click', closeText);
 $('textSend').addEventListener('click', () => {
+  unlockAudio();
   const text = $('textInput').value.trim();
   if (!text) { setStatus('내용을 입력해 주세요', 'warn', 4000); return; }
   closeText();
-  send('voice', text);
+  sendVoice(text);
 });
 $('gear').addEventListener('click', openPin);
 $('pinCancel').addEventListener('click', closePin);
@@ -234,28 +550,50 @@ $('pinClear').addEventListener('click', async () => {
   setStatus('PIN 삭제됨', 'idle', 4000);
   checkHealth();
 });
-$('ping').addEventListener('click', () => send('ping', 'ping'));
+$('ping').addEventListener('click', () => sendPing());
+
+$('waitCancel').addEventListener('click', () => {
+  stopPoll();
+  stopSpeaking();
+  showView('idle');
+  setStatus(readyText(), 'idle');
+});
+$('waitRetry').addEventListener('click', () => {
+  unlockAudio();
+  if (lastText) sendVoice(lastText);
+});
+$('replay').addEventListener('click', () => {
+  unlockAudio();
+  if (currentReply) void speakReply(currentReply);
+});
+$('stopSpeak').addEventListener('click', () => {
+  stopSpeaking();
+  setStatus('재생을 멈췄어요', 'idle', 4000);
+});
 
 /* ---------- voice ---------- */
 const hasNativeVoice = () => typeof window.CreationVoiceHandler !== 'undefined' && window.CreationVoiceHandler && typeof window.CreationVoiceHandler.postMessage === 'function';
 let voiceState = 'idle'; // idle | listening | finalizing
 let voiceMaxTimer = null;
 let voiceFinalTimer = null;
-const voiceCard = cards[0];
+const callButton = $('call');
 
 function resetVoice() {
   clearTimeout(voiceMaxTimer);
   clearTimeout(voiceFinalTimer);
   voiceState = 'idle';
-  voiceCard.classList.remove('recording');
+  callButton.classList.remove('recording');
+  callButton.querySelector('b').textContent = '그록 호출';
 }
 
 function startVoice() {
   if (busy || modalOpen() || voiceState !== 'idle') return;
-  if (!hasNativeVoice()) { openText(); return; }
+  if (!hasNativeVoice()) { showView('idle'); openText(); return; }
   voiceState = 'listening';
-  voiceCard.classList.add('recording');
-  setStatus('듣는 중… 버튼을 놓거나 다시 눌러 전송', 'listening');
+  callButton.classList.add('recording');
+  callButton.querySelector('b').textContent = '듣는 중';
+  showView('idle');
+  setStatus('듣는 중… 버튼을 놓으면 전송', 'listening');
   try { window.CreationVoiceHandler.postMessage('start'); } catch { resetVoice(); openText(); return; }
   voiceMaxTimer = setTimeout(stopVoice, VOICE_MAX_MS);
 }
@@ -264,7 +602,7 @@ function stopVoice() {
   if (voiceState !== 'listening') return;
   clearTimeout(voiceMaxTimer);
   voiceState = 'finalizing';
-  voiceCard.classList.remove('recording');
+  callButton.classList.remove('recording');
   setStatus('음성 인식 중…', 'sending');
   try { window.CreationVoiceHandler.postMessage('stop'); } catch { /* handled by timeout */ }
   voiceFinalTimer = setTimeout(() => {
@@ -275,11 +613,11 @@ function stopVoice() {
 }
 
 function onSttEnded(data) {
-  if (voiceState === 'idle') return; // late result after cancel/timeout
+  if (voiceState === 'idle') return;
   const transcript = String(data.transcript || '').trim();
   resetVoice();
   if (!transcript) { setStatus('인식된 말이 없어요 · 글로 입력해 주세요', 'warn', 6000); openText(); return; }
-  send('voice', transcript);
+  sendVoice(transcript);
 }
 
 // window.onPluginMessage is a single global slot: keep any previous handler.
@@ -292,32 +630,41 @@ window.onPluginMessage = function (data) {
   }
 };
 
-/* ---------- actions ---------- */
-function activate(action) {
-  if (busy || modalOpen()) return;
-  if (action === 'voice') {
-    if (voiceState === 'listening') stopVoice(); else startVoice();
-    return;
+function pressTalk() {
+  unlockAudio();
+  if (modalOpen() || busy) return;
+  if (voiceState === 'listening') stopVoice();
+  else if (voiceState === 'idle') {
+    stopPoll();
+    stopSpeaking();
+    startVoice();
   }
-  const def = ACTIONS[action];
-  send(action, def.text);
 }
+
+callButton.addEventListener('click', pressTalk);
 
 /* ---------- r1 hardware events ---------- */
 let longPressed = false;
 let longPressReset = null;
-window.addEventListener('scrollUp', () => { if (!modalOpen() && voiceState === 'idle') select(selected - 1); });
-window.addEventListener('scrollDown', () => { if (!modalOpen() && voiceState === 'idle') select(selected + 1); });
+function scrollReply(direction) {
+  const el = $('replyText');
+  if (!el || $('replyView').hidden || modalOpen()) return;
+  el.scrollTop += direction * 36;
+}
+window.addEventListener('scrollUp', () => scrollReply(-1));
+window.addEventListener('scrollDown', () => scrollReply(1));
 window.addEventListener('sideClick', () => {
-  if (longPressed || modalOpen()) return;
-  if (voiceState === 'listening') { stopVoice(); return; }
-  if (voiceState !== 'idle') return;
-  activate(ORDER[selected]);
+  if (longPressed) return;
+  pressTalk();
 });
 window.addEventListener('longPressStart', () => {
   clearTimeout(longPressReset);
   longPressed = true;
-  select(0);
+  unlockAudio();
+  if (modalOpen()) return;
+  if (voiceState === 'listening') return;
+  stopPoll();
+  stopSpeaking();
   startVoice();
 });
 window.addEventListener('longPressEnd', () => {
@@ -351,5 +698,5 @@ document.addEventListener('keyup', event => {
 });
 
 /* ---------- boot ---------- */
-render();
+showView('idle');
 pinStore.load().then(value => { pin = value; }).catch(() => {}).finally(checkHealth);
