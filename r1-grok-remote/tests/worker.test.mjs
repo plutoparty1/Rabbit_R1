@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker from '../src/worker.js';
+import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import worker, { DEFAULT_GROK_WEBHOOK_URL, VERSION } from '../src/worker.js';
+
+const execFileAsync = promisify(execFile);
+const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 
 const URL_ = 'https://example.test/api/trigger';
 const base = { GROK_WEBHOOK_URL: 'https://hook.test/x', GROK_WEBHOOK_SECRET: 'unit-test-secret' };
@@ -15,7 +22,8 @@ function mockFetch(handler) {
 test('health reports config without leaking secrets', async () => {
   const res = await worker.fetch(new Request('https://example.test/api/health'), { ...base, REMOTE_PIN: '1234' });
   const data = await res.json();
-  assert.deepEqual(data, { ok: true, pinRequired: true, webhookConfigured: true });
+  assert.deepEqual(data, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION });
+  assert.equal(JSON.stringify(data).includes('unit-test-secret'), false);
 });
 
 test('trigger fails clearly when secret is missing', async () => {
@@ -106,4 +114,70 @@ test('upstream timeout aborts with 504', async () => {
 test('non-API paths fall through to static assets', async () => {
   const res = await worker.fetch(new Request('https://example.test/'), { ASSETS: { fetch: async () => new Response('asset') } });
   assert.equal(await res.text(), 'asset');
+});
+
+test('defaults GROK_WEBHOOK_URL when env omits it', async () => {
+  let seenUrl;
+  let seenAuth;
+  const restore = mockFetch(async (url, init) => {
+    seenUrl = String(url);
+    seenAuth = init.headers.Authorization;
+    return new Response('{}', { status: 200 });
+  });
+  try {
+    const res = await worker.fetch(post({ action: 'voice', text: '안녕' }), { GROK_WEBHOOK_SECRET: 'unit-test-secret' });
+    assert.equal((await res.json()).ok, true);
+    assert.equal(seenUrl, DEFAULT_GROK_WEBHOOK_URL);
+    assert.equal(seenAuth, 'Bearer unit-test-secret');
+    const empty = await worker.fetch(post({ action: 'briefing' }), { GROK_WEBHOOK_URL: '', GROK_WEBHOOK_SECRET: 'unit-test-secret' });
+    assert.equal(empty.status, 200);
+    assert.equal(seenUrl, DEFAULT_GROK_WEBHOOK_URL);
+  } finally { restore(); }
+});
+
+test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook default', async () => {
+  await execFileAsync(process.execPath, ['scripts/build.mjs'], { cwd: projectRoot });
+  const built = await import(`../dist/server/index.js?t=${Date.now()}`);
+  assert.equal(typeof built.default.fetch, 'function');
+  assert.equal(built.default.fetch.length, 3);
+
+  const index = await built.default.fetch(new Request('https://example.test/?v=test'));
+  assert.equal(index.status, 200);
+  assert.equal(index.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(index.headers.get('cache-control'), 'no-cache');
+  assert.equal(await index.text(), await readFile(new URL('../dist/index.html', import.meta.url), 'utf8'));
+
+  const head = await built.default.fetch(new Request('https://example.test/app.mjs', { method: 'HEAD' }));
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  assert.equal(head.headers.get('content-type'), 'text/javascript; charset=utf-8');
+  assert.equal(head.headers.get('cache-control'), 'no-cache');
+
+  for (const name of ['app.mjs', 'style.css', 'index.html']) {
+    const res = await built.default.fetch(new Request('https://example.test/' + name));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-cache');
+    assert.equal(await res.text(), await readFile(new URL('../dist/' + name, import.meta.url), 'utf8'));
+  }
+  assert.equal((await built.default.fetch(new Request('https://example.test/style.css'))).headers.get('content-type'), 'text/css; charset=utf-8');
+  assert.equal((await built.default.fetch(new Request('https://example.test/missing'))).status, 404);
+
+  const viaBinding = await built.default.fetch(new Request('https://example.test/'), {
+    ASSETS: { fetch: async () => new Response('binding') },
+  });
+  assert.equal(await viaBinding.text(), 'binding');
+
+  let seen;
+  const restore = mockFetch(async (url, init) => { seen = { url: String(url), init }; return new Response('{}', { status: 202 }); });
+  try {
+    const res = await built.default.fetch(post({ action: 'briefing' }), { GROK_WEBHOOK_SECRET: 'unit-test-secret' });
+    assert.deepEqual(await res.json(), { ok: true, status: 202, action: 'briefing' });
+    assert.equal(seen.url, DEFAULT_GROK_WEBHOOK_URL);
+    assert.equal(seen.init.headers.Authorization, 'Bearer unit-test-secret');
+    const health = await (await built.default.fetch(
+      new Request('https://example.test/api/health'),
+      { GROK_WEBHOOK_SECRET: 'unit-test-secret', REMOTE_PIN: '1234' },
+    )).json();
+    assert.deepEqual(health, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION });
+  } finally { restore(); }
 });

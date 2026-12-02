@@ -2,7 +2,12 @@
 // The browser (r1 WebView) cannot call the Grok Bot webhook directly because the
 // webhook answers CORS preflights without Access-Control-Allow-Origin. This Worker
 // serves the Creation and relays /api/trigger server-side, so the webhook secret
-// only ever lives in Cloudflare secrets (never in the repo, QR or device).
+// only ever lives in hosting secrets (never in the repo, QR or device).
+//
+// Cloudflare Wrangler injects env.ASSETS plus wrangler.jsonc vars. ChatGPT Sites
+// does neither: scripts/build.mjs embeds dist/ into dist/server/assets.mjs and
+// dist/server/index.js calls createFetch(assets). When GROK_WEBHOOK_URL is unset,
+// the public webhook address below is used so Site Settings only needs the secret.
 
 const ACTIONS = new Set(['voice', 'briefing', 'check', 'ping']);
 const DEFAULT_TEXT = {
@@ -14,6 +19,10 @@ const ALLOWED_ORIGINS = new Set(['https://plutoparty1.github.io']);
 const UPSTREAM_TIMEOUT_MS = 12000;
 const MAX_BODY_BYTES = 4096;
 const MAX_TEXT_CHARS = 1000;
+
+// Same public address as wrangler.jsonc vars.GROK_WEBHOOK_URL. Not a secret.
+export const DEFAULT_GROK_WEBHOOK_URL = 'https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2';
+export const VERSION = '1.0.0';
 
 function corsHeaders(request) {
   const origin = request.headers.get('Origin');
@@ -54,6 +63,35 @@ function checkPin(request, env) {
   const sent = request.headers.get('X-Remote-Pin');
   if (!sent) return 'pin_required';
   return safeEqual(sent, env.REMOTE_PIN) ? null : 'pin_invalid';
+}
+
+function resolveEnv(env) {
+  const source = env && typeof env === 'object' ? env : {};
+  return {
+    ...source,
+    GROK_WEBHOOK_URL: source.GROK_WEBHOOK_URL || DEFAULT_GROK_WEBHOOK_URL,
+  };
+}
+
+function serveEmbedded(request, assets) {
+  if (!['GET', 'HEAD'].includes(request.method)) {
+    return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+  const url = new URL(request.url);
+  const asset = assets[url.pathname === '/' ? '/index.html' : url.pathname];
+  if (!asset) return new Response('Not found', { status: 404 });
+  const body = request.method === 'HEAD'
+    ? null
+    : asset.encoding === 'base64'
+      ? Uint8Array.from(atob(asset.body), char => char.charCodeAt(0))
+      : asset.body;
+  return new Response(body, {
+    headers: {
+      'Content-Type': asset.type,
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 async function readBody(request) {
@@ -114,12 +152,15 @@ async function handleTrigger(request, env) {
   }
 }
 
-export default {
-  async fetch(request, env) {
+export function createFetch(embeddedAssets = null) {
+  return async function fetch(request, env, ctx) {
+    void ctx;
+    env = resolveEnv(env);
     const url = new URL(request.url);
 
     if (!url.pathname.startsWith('/api/')) {
       if (env.ASSETS) return env.ASSETS.fetch(request);
+      if (embeddedAssets) return serveEmbedded(request, embeddedAssets);
       return new Response('Not found', { status: 404 });
     }
 
@@ -129,8 +170,9 @@ export default {
       if (request.method !== 'GET') return json(request, { ok: false, error: 'method_not_allowed' }, 405);
       return json(request, {
         ok: true,
-        pinRequired: Boolean(env.REMOTE_PIN),
         webhookConfigured: Boolean(env.GROK_WEBHOOK_SECRET),
+        pinRequired: Boolean(env.REMOTE_PIN),
+        version: VERSION,
       });
     }
 
@@ -140,5 +182,9 @@ export default {
     }
 
     return json(request, { ok: false, error: 'not_found' }, 404);
-  },
+  };
+}
+
+export default {
+  fetch: createFetch(null),
 };
