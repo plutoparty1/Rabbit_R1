@@ -6,7 +6,8 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*"],
+    "exclude": ["server/**"]
   },
   "vars": {
     "GROK_WEBHOOK_URL": "https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2"
