@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import worker, { DEFAULT_GROK_WEBHOOK_URL, VERSION } from '../src/worker.js';
+import worker, { DEFAULT_GROK_WEBHOOK_URL, VERSION, createFetch, createReplyStore, replyStore } from '../src/worker.js';
 
 const execFileAsync = promisify(execFile);
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -44,8 +44,12 @@ test('forwards payload with bearer secret and returns clean JSON', async () => {
   let seen;
   const restore = mockFetch(async (url, init) => { seen = { url, init }; return new Response('{}', { status: 202 }); });
   try {
-    const res = await worker.fetch(post({ action: 'voice', text: '  안녕  ' }), base);
-    assert.deepEqual(await res.json(), { ok: true, status: 202, action: 'voice' });
+    const res = await worker.fetch(post({ action: 'voice', text: '  안녕  ', requestId: 'voice-req-01' }), base);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.status, 202);
+    assert.equal(body.action, 'voice');
+    assert.equal(body.requestId, 'voice-req-01');
     assert.equal(seen.url, base.GROK_WEBHOOK_URL);
     assert.equal(seen.init.headers.Authorization, 'Bearer unit-test-secret');
     assert.equal(seen.init.headers['Content-Type'], 'application/json');
@@ -53,6 +57,8 @@ test('forwards payload with bearer secret and returns clean JSON', async () => {
     assert.equal(sent.action, 'voice');
     assert.equal(sent.text, '안녕');
     assert.equal(sent.source, 'rabbit-r1');
+    assert.equal(sent.requestId, 'voice-req-01');
+    assert.equal(sent.callbackUrl, 'https://example.test/api/reply');
     assert.ok(!Number.isNaN(Date.parse(sent.sentAt)));
   } finally { restore(); }
 });
@@ -62,12 +68,16 @@ test('briefing/check get default text; ping never calls upstream', async () => {
   const restore = mockFetch(async (url, init) => { calls.push(JSON.parse(init.body)); return new Response('ok'); });
   try {
     await worker.fetch(post({ action: 'briefing' }), base);
-    await worker.fetch(post({ action: 'check' }), base);
+    await worker.fetch(new Request('https://r1.example/api/trigger', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'check' }) }), base);
     const ping = await (await worker.fetch(post({ action: 'ping' }), base)).json();
     assert.equal(calls.length, 2);
     assert.equal(calls[0].text, '오늘 일정과 중요 이메일 브리핑해줘');
+    assert.equal(calls[0].callbackUrl, 'https://example.test/api/reply');
+    assert.match(calls[0].requestId, /^[A-Za-z0-9_-]{8,80}$/);
     assert.equal(calls[1].text, '경기 광주 새 매물·경매와 오늘 참여 가능한 이벤트 체크해줘');
+    assert.equal(calls[1].callbackUrl, 'https://r1.example/api/reply');
     assert.equal(ping.forwarded, false);
+    assert.equal(ping.requestId, undefined);
   } finally { restore(); }
 });
 
@@ -153,7 +163,7 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
   assert.equal(head.headers.get('content-type'), 'text/javascript; charset=utf-8');
   assert.equal(head.headers.get('cache-control'), 'no-cache');
 
-  for (const name of ['app.mjs', 'style.css', 'index.html']) {
+  for (const name of ['app.mjs', 'speakers.mjs', 'style.css', 'index.html']) {
     const res = await built.default.fetch(new Request('https://example.test/' + name));
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-cache');
@@ -162,16 +172,37 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
   assert.equal((await built.default.fetch(new Request('https://example.test/style.css'))).headers.get('content-type'), 'text/css; charset=utf-8');
   assert.equal((await built.default.fetch(new Request('https://example.test/missing'))).status, 404);
 
+  const indexHtml = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
   const viaBinding = await built.default.fetch(new Request('https://example.test/'), {
     ASSETS: { fetch: async () => new Response('binding') },
   });
-  assert.equal(await viaBinding.text(), 'binding');
+  assert.equal(await viaBinding.text(), indexHtml);
+
+  const emptyBinding = await built.default.fetch(new Request('https://example.test/style.css'), { ASSETS: {} });
+  assert.equal(emptyBinding.status, 200);
+  assert.equal(emptyBinding.headers.get('content-type'), 'text/css; charset=utf-8');
+
+  const throwingBinding = await built.default.fetch(new Request('https://example.test/app.mjs'), {
+    ASSETS: { fetch() { throw new Error('empty assets binding'); } },
+  });
+  assert.equal(throwingBinding.status, 200);
+  assert.match(await throwingBinding.text(), /그록 호출|sendVoice|팀강록/);
+
+  const fallback = await built.default.fetch(new Request('https://example.test/only-on-binding.txt'), {
+    ASSETS: { fetch: async () => new Response('from-binding') },
+  });
+  assert.equal(await fallback.text(), 'from-binding');
 
   let seen;
   const restore = mockFetch(async (url, init) => { seen = { url: String(url), init }; return new Response('{}', { status: 202 }); });
   try {
     const res = await built.default.fetch(post({ action: 'briefing' }), { GROK_WEBHOOK_SECRET: 'unit-test-secret' });
-    assert.deepEqual(await res.json(), { ok: true, status: 202, action: 'briefing' });
+    const triggered = await res.json();
+    assert.equal(triggered.ok, true);
+    assert.equal(triggered.status, 202);
+    assert.equal(triggered.action, 'briefing');
+    assert.equal(JSON.parse(seen.init.body).requestId, triggered.requestId);
+    assert.equal(JSON.parse(seen.init.body).callbackUrl, 'https://example.test/api/reply');
     assert.equal(seen.url, DEFAULT_GROK_WEBHOOK_URL);
     assert.equal(seen.init.headers.Authorization, 'Bearer unit-test-secret');
     const health = await (await built.default.fetch(
@@ -180,4 +211,195 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
     )).json();
     assert.deepEqual(health, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION });
   } finally { restore(); }
+});
+
+test('embedded assets are served before an empty ASSETS binding', async () => {
+  const fetch = createFetch({
+    '/index.html': { type: 'text/html; charset=utf-8', body: '<p>embedded voice</p>' },
+  });
+  const empty = await fetch(new Request('https://example.test/'), { ASSETS: {} });
+  assert.equal(await empty.text(), '<p>embedded voice</p>');
+  const throwing = await fetch(new Request('https://example.test/'), {
+    ASSETS: { fetch() { throw new Error('empty binding'); } },
+  });
+  assert.equal(await throwing.text(), '<p>embedded voice</p>');
+  const fallback = await fetch(new Request('https://example.test/extra.txt'), {
+    ASSETS: { fetch: async () => new Response('from-binding') },
+  });
+  assert.equal(await fallback.text(), 'from-binding');
+  const plain = await worker.fetch(new Request('https://example.test/'), {
+    ASSETS: { fetch: async () => new Response('wrangler') },
+  });
+  assert.equal(await plain.text(), 'wrangler');
+});
+
+test('reply store expires and survives a memory drop through the cache', async () => {
+  let clock = 1_700_000_000_000;
+  const saved = new Map();
+  const store = createReplyStore({
+    ttlMs: 1000,
+    now: () => clock,
+    getCache: async () => ({
+      async put(request, response) { saved.set(request.url, await response.text()); },
+      async match(request) {
+        const body = saved.get(request.url);
+        return body === undefined ? undefined : new Response(body);
+      },
+      async delete(request) { saved.delete(request.url); },
+    }),
+  });
+  await store.put({ id: 'cache-id-01', speaker: 'team', speakerName: '팀강록', text: '안녕', createdAt: '2026-12-02T00:00:00.000Z' });
+  store.forgetMemory();
+  assert.equal((await store.get('cache-id-01')).text, '안녕');
+  assert.equal((await store.getLatest()).id, 'cache-id-01');
+  clock += 1001;
+  assert.equal(await store.get('cache-id-01'), null);
+  assert.equal(await store.getLatest(), null);
+});
+
+async function signBody(body, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body)));
+  return [...mac].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+test('reply API authenticates, stores and returns pending then ready', async () => {
+  replyStore.forgetMemory();
+  const pending = await worker.fetch(new Request('https://example.test/api/reply?id=missing-id'), base);
+  assert.deepEqual(await pending.json(), { ok: true, status: 'pending' });
+  const missing = await worker.fetch(new Request('https://example.test/api/reply'), base);
+  assert.equal(missing.status, 400);
+
+  const denied = await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong-secret' },
+    body: JSON.stringify({ id: 'reply-denied-1', speaker: 'dev', text: '비밀' }),
+  }), base);
+  const deniedBody = await denied.text();
+  assert.equal(denied.status, 401);
+  assert.ok(deniedBody.includes('unauthorized'));
+  assert.ok(!deniedBody.includes('unit-test-secret'));
+  assert.equal((await (await worker.fetch(new Request('https://example.test/api/reply?id=reply-denied-1'), base)).json()).status, 'pending');
+
+  const unconfigured = await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer unit-test-secret', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'reply-no-secret', text: '안녕' }),
+  }), { GROK_WEBHOOK_URL: base.GROK_WEBHOOK_URL });
+  assert.equal(unconfigured.status, 500);
+
+  const payload = { id: 'reply-ready-01', speaker: 'dev', speakerName: '개발자 강록', text: '코드 봤어요' };
+  const posted = await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer unit-test-secret' },
+    body: JSON.stringify(payload),
+  }), { ...base, REMOTE_PIN: '1234' });
+  assert.deepEqual(await posted.json(), { ok: true, id: 'reply-ready-01' });
+
+  const locked = await worker.fetch(new Request('https://example.test/api/reply?id=reply-ready-01'), { ...base, REMOTE_PIN: '1234' });
+  assert.equal(locked.status, 401);
+  const ready = await worker.fetch(new Request('https://example.test/api/reply?id=reply-ready-01', {
+    headers: { 'X-Remote-Pin': '1234' },
+  }), { ...base, REMOTE_PIN: '1234' });
+  const readyBody = await ready.json();
+  assert.equal(readyBody.ok, true);
+  assert.equal(readyBody.status, 'ready');
+  assert.equal(readyBody.reply.id, 'reply-ready-01');
+  assert.equal(readyBody.reply.speaker, 'dev');
+  assert.equal(readyBody.reply.speakerName, '개발자 강록');
+  assert.equal(readyBody.reply.text, '코드 봤어요');
+  assert.ok(!Number.isNaN(Date.parse(readyBody.reply.createdAt)));
+  assert.equal(readyBody.reply.audioBase64, undefined);
+  assert.equal(readyBody.reply.expiresAt, undefined);
+
+  const latest = await (await worker.fetch(new Request('https://example.test/api/reply?latest=1'), base)).json();
+  assert.equal(latest.status, 'ready');
+  assert.equal(latest.reply.id, 'reply-ready-01');
+
+  const audio = 'aGk=';
+  const raw = JSON.stringify({
+    id: 'reply-audio-01',
+    speaker: 'musician',
+    speakerName: '뮤지션 강록',
+    text: '들려줄게요',
+    audioBase64: audio,
+    audioMime: 'audio/mpeg',
+  });
+  const signature = await signBody(raw, base.GROK_WEBHOOK_SECRET);
+  const signed = await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Webhook-Signature-256': `sha256=${signature}` },
+    body: raw,
+  }), base);
+  assert.equal(signed.status, 200);
+  const heard = await (await worker.fetch(new Request('https://example.test/api/reply?id=reply-audio-01'), base)).json();
+  assert.equal(heard.reply.audioBase64, audio);
+  assert.equal(heard.reply.audioMime, 'audio/mpeg');
+  assert.equal(heard.reply.speaker, 'musician');
+
+  const badSig = await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Webhook-Signature-256': 'aa' },
+    body: raw,
+  }), base);
+  assert.equal(badSig.status, 401);
+
+  const spaced = raw.replace('들려줄게요', '들려 줄게요');
+  const stale = await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Webhook-Signature-256': signature },
+    body: spaced,
+  }), base);
+  assert.equal(stale.status, 401);
+
+  assert.equal((await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer unit-test-secret', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'nope', text: '짧음' }),
+  }), base)).status, 400);
+  assert.equal((await worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer unit-test-secret', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'reply-empty-01', text: '   ' }),
+  }), base)).status, 400);
+  assert.equal((await worker.fetch(new Request('https://example.test/api/reply', { method: 'PUT' }), base)).status, 405);
+
+  const cache = new Map();
+  const previousCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async put(request, response) { cache.set(request.url, await response.text()); },
+      async match(request) {
+        const body = cache.get(request.url);
+        return body === undefined ? undefined : new Response(body);
+      },
+      async delete(request) { cache.delete(request.url); },
+    },
+  };
+  try {
+    const again = await worker.fetch(new Request('https://example.test/api/reply', {
+      method: 'POST',
+      headers: { Authorization: `bearer ${base.GROK_WEBHOOK_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'reply-cache-01', text: '캐시', speaker: 'secretary', speakerName: '비서 강록' }),
+    }), base);
+    assert.equal(again.status, 200);
+    assert.ok(cache.size >= 2);
+    replyStore.forgetMemory();
+    const revived = await (await worker.fetch(new Request('https://example.test/api/reply?id=reply-cache-01'), base)).json();
+    assert.equal(revived.status, 'ready');
+    assert.equal(revived.reply.text, '캐시');
+    assert.equal(revived.reply.speakerName, '비서 강록');
+    const revivedLatest = await (await worker.fetch(new Request('https://example.test/api/reply?latest=1'), base)).json();
+    assert.equal(revivedLatest.reply.id, 'reply-cache-01');
+  } finally {
+    if (previousCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = previousCaches;
+    replyStore.forgetMemory();
+  }
 });

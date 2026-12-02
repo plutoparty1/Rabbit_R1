@@ -1,13 +1,18 @@
-// Grok Bot remote proxy for the rabbit r1 Creation.
-// The browser (r1 WebView) cannot call the Grok Bot webhook directly because the
-// webhook answers CORS preflights without Access-Control-Allow-Origin. This Worker
-// serves the Creation and relays /api/trigger server-side, so the webhook secret
-// only ever lives in hosting secrets (never in the repo, QR or device).
+// Two-way Grok voice proxy for the rabbit r1 Creation.
+// The r1 WebView cannot call the Grok Bot webhook directly: the webhook answers
+// CORS preflights without Access-Control-Allow-Origin. This Worker serves the
+// Creation and relays /api/trigger server-side, so the webhook secret only lives
+// in hosting secrets (never in the repo, QR or device).
 //
-// Cloudflare Wrangler injects env.ASSETS plus wrangler.jsonc vars. ChatGPT Sites
-// does neither: scripts/build.mjs embeds dist/ into dist/server/assets.mjs and
-// dist/server/index.js calls createFetch(assets). When GROK_WEBHOOK_URL is unset,
-// the public webhook address below is used so Site Settings only needs the secret.
+// The bot calls back POST /api/reply. Replies are kept for about 10 minutes in
+// caches.default (synthetic cache URLs) with an in-memory Map for the same
+// isolate and for local Node/tests where caches.default does not exist.
+// ChatGPT Sites injects an empty env.ASSETS binding and no KV, so embedded
+// files from assets.mjs are served before that binding is consulted.
+//
+// Cloudflare Wrangler injects a real env.ASSETS binding plus wrangler.jsonc vars.
+// When GROK_WEBHOOK_URL is unset, the public webhook address below is used so
+// Site Settings only needs the secret.
 
 const ACTIONS = new Set(['voice', 'briefing', 'check', 'ping']);
 const DEFAULT_TEXT = {
@@ -18,11 +23,16 @@ const DEFAULT_TEXT = {
 const ALLOWED_ORIGINS = new Set(['https://plutoparty1.github.io']);
 const UPSTREAM_TIMEOUT_MS = 12000;
 const MAX_BODY_BYTES = 4096;
+const MAX_REPLY_BYTES = 1_500_000;
 const MAX_TEXT_CHARS = 1000;
+const MAX_REPLY_TEXT_CHARS = 4000;
+const MAX_AUDIO_CHARS = 1_000_000;
+const REPLY_TTL_MS = 10 * 60 * 1000;
+const CACHE_ORIGIN = 'https://r1-grok-remote.cache';
 
 // Same public address as wrangler.jsonc vars.GROK_WEBHOOK_URL. Not a secret.
 export const DEFAULT_GROK_WEBHOOK_URL = 'https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2';
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 
 function corsHeaders(request) {
   const origin = request.headers.get('Origin');
@@ -30,7 +40,7 @@ function corsHeaders(request) {
   if (origin && ALLOWED_ORIGINS.has(origin)) {
     headers['Access-Control-Allow-Origin'] = origin;
     headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, X-Remote-Pin';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Remote-Pin, X-Webhook-Signature-256';
     headers['Access-Control-Max-Age'] = '86400';
   }
   return headers;
@@ -47,11 +57,19 @@ function json(request, body, status = 200) {
   });
 }
 
-// Constant-time-ish string comparison so the PIN check does not leak its length/prefix.
+// Constant-time-ish string comparison so secret checks do not leak length/prefix.
 function safeEqual(a, b) {
   const enc = new TextEncoder();
   const x = enc.encode(String(a));
   const y = enc.encode(String(b));
+  let diff = x.length ^ y.length;
+  const len = Math.max(x.length, y.length);
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
+  return diff === 0;
+}
+
+function safeEqualBytes(x, y) {
+  if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array)) return false;
   let diff = x.length ^ y.length;
   const len = Math.max(x.length, y.length);
   for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
@@ -94,9 +112,33 @@ function serveEmbedded(request, assets) {
   });
 }
 
-async function readBody(request) {
+// Embedded UI wins. ChatGPT Sites sets env.ASSETS to an empty binding that is
+// truthy but cannot serve dist/. A real Wrangler binding is used only when the
+// file is not in the embedded map (or when this Worker was started without one).
+async function serveStatic(request, env, embeddedAssets) {
+  if (embeddedAssets) {
+    const embedded = serveEmbedded(request, embeddedAssets);
+    if (embedded.status !== 404) return embedded;
+  }
+  const assets = env && env.ASSETS;
+  if (assets && typeof assets.fetch === 'function') {
+    try {
+      return await assets.fetch(request);
+    } catch {
+      /* empty ChatGPT Sites binding */
+    }
+  }
+  if (embeddedAssets) return serveEmbedded(request, embeddedAssets);
+  return new Response('Not found', { status: 404 });
+}
+
+async function readRaw(request, maxBytes) {
   const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) return { error: 'body_too_large' };
+  if (new TextEncoder().encode(text).length > maxBytes) return { error: 'body_too_large' };
+  return { text };
+}
+
+function parseJsonObject(text) {
   try {
     const value = JSON.parse(text);
     if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'invalid_json' };
@@ -106,6 +148,203 @@ async function readBody(request) {
   }
 }
 
+export function normalizeRequestId(value) {
+  if (typeof value !== 'string') return '';
+  const id = value.trim();
+  return /^[A-Za-z0-9_-]{8,80}$/.test(id) ? id : '';
+}
+
+function createRequestId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function callbackUrlFor(request) {
+  return new URL('/api/reply', request.url).toString();
+}
+
+function bearerToken(request) {
+  const header = request.headers.get('Authorization') || '';
+  const match = /^Bearer\s+(\S+)$/i.exec(header);
+  return match ? match[1] : '';
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== 'string' || !/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) return null;
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+async function verifyWebhookSignature(raw, header, secret) {
+  if (!header || !globalThis.crypto?.subtle) return false;
+  const token = String(header).trim().replace(/^sha256=/i, '');
+  const given = hexToBytes(token);
+  if (!given) return false;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw)));
+  return safeEqualBytes(mac, given);
+}
+
+async function authorizeReply(request, env, raw) {
+  if (!env.GROK_WEBHOOK_SECRET) return 'webhook_not_configured';
+  const bearer = bearerToken(request);
+  if (bearer && safeEqual(bearer, env.GROK_WEBHOOK_SECRET)) return null;
+  const signature = request.headers.get('X-Webhook-Signature-256');
+  if (signature && await verifyWebhookSignature(raw, signature, env.GROK_WEBHOOK_SECRET)) return null;
+  return 'unauthorized';
+}
+
+function clipText(value, max) {
+  const text = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function normalizeAudio(value) {
+  if (value == null || value === '') return '';
+  if (typeof value !== 'string') return null;
+  const compact = value.replace(/\s+/g, '');
+  if (!compact) return '';
+  if (compact.length > MAX_AUDIO_CHARS || compact.length % 4 !== 0) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+  return compact;
+}
+
+function normalizeMime(value, hasAudio) {
+  if (!hasAudio) return '';
+  if (value == null || value === '') return 'audio/mpeg';
+  if (typeof value !== 'string') return null;
+  const mime = value.trim().toLowerCase();
+  if (!/^audio\/[a-z0-9.+-]{1,40}$/.test(mime)) return null;
+  return mime;
+}
+
+function publicReply(record) {
+  const reply = {
+    id: record.id,
+    speaker: record.speaker,
+    speakerName: record.speakerName,
+    text: record.text,
+    createdAt: record.createdAt,
+  };
+  if (record.audioBase64) reply.audioBase64 = record.audioBase64;
+  if (record.audioMime) reply.audioMime = record.audioMime;
+  return reply;
+}
+
+async function defaultGetCache() {
+  try {
+    const cache = globalThis.caches && globalThis.caches.default;
+    if (cache && typeof cache.put === 'function' && typeof cache.match === 'function') return cache;
+  } catch {
+    /* Node tests and hosts without the Cache API */
+  }
+  return null;
+}
+
+function cacheRequest(id) {
+  return new Request(`${CACHE_ORIGIN}/reply/${encodeURIComponent(id)}`);
+}
+
+export function createReplyStore(options = {}) {
+  const ttlMs = options.ttlMs ?? REPLY_TTL_MS;
+  const now = options.now ?? (() => Date.now());
+  const getCache = options.getCache ?? defaultGetCache;
+  const memory = new Map();
+  let latestId = null;
+
+  function live(record) {
+    return Boolean(record && record.expiresAt > now());
+  }
+
+  function remember(record) {
+    for (const [key, value] of memory) if (!live(value)) memory.delete(key);
+    memory.set(record.id, record);
+    latestId = record.id;
+    while (memory.size > 50) {
+      const oldest = memory.keys().next().value;
+      if (oldest === record.id) break;
+      memory.delete(oldest);
+    }
+  }
+
+  async function readCache(id) {
+    try {
+      const cache = await getCache();
+      if (!cache) return null;
+      const res = await cache.match(cacheRequest(id));
+      if (!res) return null;
+      const record = await res.json();
+      if (!record || typeof record !== 'object' || !live(record)) {
+        try { await cache.delete?.(cacheRequest(id)); } catch { /* ignore */ }
+        return null;
+      }
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  async function put(reply) {
+    const record = { ...reply, expiresAt: now() + ttlMs };
+    remember(record);
+    try {
+      const cache = await getCache();
+      if (cache) {
+        const headers = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': `public, max-age=${Math.max(1, Math.ceil(ttlMs / 1000))}`,
+        };
+        const body = JSON.stringify(record);
+        await cache.put(cacheRequest(record.id), new Response(body, { headers }));
+        await cache.put(cacheRequest('latest'), new Response(body, { headers }));
+      }
+    } catch {
+      /* The in-memory copy still serves this isolate. */
+    }
+    return record;
+  }
+
+  async function get(id) {
+    const cached = memory.get(id);
+    if (live(cached)) return cached;
+    if (cached) memory.delete(id);
+    const record = await readCache(id);
+    if (record) memory.set(record.id, record);
+    return record;
+  }
+
+  async function getLatest() {
+    if (latestId) {
+      const record = await get(latestId);
+      if (record) return record;
+      latestId = null;
+    }
+    const record = await readCache('latest');
+    if (!record) return null;
+    latestId = record.id;
+    memory.set(record.id, record);
+    return record;
+  }
+
+  function forgetMemory() {
+    memory.clear();
+    latestId = null;
+  }
+
+  return { put, get, getLatest, forgetMemory, ttlMs };
+}
+
+export const replyStore = createReplyStore();
+
 async function handleTrigger(request, env) {
   if (!env.GROK_WEBHOOK_SECRET) return json(request, { ok: false, error: 'webhook_not_configured' }, 500);
   if (!env.GROK_WEBHOOK_URL) return json(request, { ok: false, error: 'webhook_url_missing' }, 500);
@@ -113,8 +352,10 @@ async function handleTrigger(request, env) {
   const pinError = checkPin(request, env);
   if (pinError) return json(request, { ok: false, error: pinError }, 401);
 
-  const body = await readBody(request);
-  if (body.error) return json(request, { ok: false, error: body.error }, body.error === 'body_too_large' ? 413 : 400);
+  const raw = await readRaw(request, MAX_BODY_BYTES);
+  if (raw.error) return json(request, { ok: false, error: raw.error }, raw.error === 'body_too_large' ? 413 : 400);
+  const body = parseJsonObject(raw.text);
+  if (body.error) return json(request, { ok: false, error: body.error }, 400);
 
   const action = typeof body.value.action === 'string' ? body.value.action : '';
   if (!ACTIONS.has(action)) return json(request, { ok: false, error: 'invalid_action' }, 400);
@@ -127,7 +368,15 @@ async function handleTrigger(request, env) {
   // ping only verifies Worker + PIN + secret configuration; it does not wake Grok Bot.
   if (action === 'ping') return json(request, { ok: true, status: 200, action, forwarded: false });
 
-  const payload = { action, text, source: 'rabbit-r1', sentAt: new Date().toISOString() };
+  const requestId = normalizeRequestId(body.value.requestId) || createRequestId();
+  const payload = {
+    action,
+    text,
+    source: 'rabbit-r1',
+    sentAt: new Date().toISOString(),
+    requestId,
+    callbackUrl: callbackUrlFor(request),
+  };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
   try {
@@ -141,7 +390,7 @@ async function handleTrigger(request, env) {
       signal: controller.signal,
     });
     try { await upstream.arrayBuffer(); } catch { /* the body is not needed */ }
-    if (upstream.ok) return json(request, { ok: true, status: upstream.status, action });
+    if (upstream.ok) return json(request, { ok: true, status: upstream.status, action, requestId });
     const error = upstream.status === 401 || upstream.status === 403 ? 'upstream_rejected' : `upstream_${upstream.status}`;
     return json(request, { ok: false, error, status: upstream.status }, 502);
   } catch (error) {
@@ -152,17 +401,63 @@ async function handleTrigger(request, env) {
   }
 }
 
+async function handleReplyPost(request, env) {
+  const raw = await readRaw(request, MAX_REPLY_BYTES);
+  if (raw.error) return json(request, { ok: false, error: raw.error }, 413);
+  const authError = await authorizeReply(request, env, raw.text);
+  if (authError) return json(request, { ok: false, error: authError }, authError === 'webhook_not_configured' ? 500 : 401);
+
+  const body = parseJsonObject(raw.text);
+  if (body.error) return json(request, { ok: false, error: body.error }, 400);
+
+  const id = normalizeRequestId(body.value.id);
+  if (!id) return json(request, { ok: false, error: 'invalid_id' }, 400);
+
+  const audioBase64 = normalizeAudio(body.value.audioBase64);
+  if (audioBase64 == null) return json(request, { ok: false, error: 'invalid_audio' }, 400);
+  const audioMime = normalizeMime(body.value.audioMime, Boolean(audioBase64));
+  if (audioMime == null) return json(request, { ok: false, error: 'invalid_audio' }, 400);
+
+  if (typeof body.value.text !== 'string') return json(request, { ok: false, error: 'invalid_text' }, 400);
+  const text = clipText(body.value.text, MAX_REPLY_TEXT_CHARS);
+  if (!text && !audioBase64) return json(request, { ok: false, error: 'empty_text' }, 400);
+
+  const speaker = clipText(typeof body.value.speaker === 'string' ? body.value.speaker : '', 40) || 'team';
+  let speakerName = clipText(typeof body.value.speakerName === 'string' ? body.value.speakerName : '', 40);
+  if (!speakerName) speakerName = speaker === 'team' ? '팀강록' : speaker;
+
+  const reply = {
+    id,
+    speaker,
+    speakerName,
+    text,
+    createdAt: new Date().toISOString(),
+  };
+  if (audioBase64) reply.audioBase64 = audioBase64;
+  if (audioMime) reply.audioMime = audioMime;
+  await replyStore.put(reply);
+  return json(request, { ok: true, id });
+}
+
+async function handleReplyGet(request, env) {
+  const pinError = checkPin(request, env);
+  if (pinError) return json(request, { ok: false, error: pinError }, 401);
+  const url = new URL(request.url);
+  const latest = url.searchParams.get('latest') === '1';
+  const id = normalizeRequestId(url.searchParams.get('id') || '');
+  if (!latest && !id) return json(request, { ok: false, error: 'missing_id' }, 400);
+  const record = id ? await replyStore.get(id) : await replyStore.getLatest();
+  if (!record) return json(request, { ok: true, status: 'pending' });
+  return json(request, { ok: true, status: 'ready', reply: publicReply(record) });
+}
+
 export function createFetch(embeddedAssets = null) {
   return async function fetch(request, env, ctx) {
     void ctx;
     env = resolveEnv(env);
     const url = new URL(request.url);
 
-    if (!url.pathname.startsWith('/api/')) {
-      if (env.ASSETS) return env.ASSETS.fetch(request);
-      if (embeddedAssets) return serveEmbedded(request, embeddedAssets);
-      return new Response('Not found', { status: 404 });
-    }
+    if (!url.pathname.startsWith('/api/')) return serveStatic(request, env, embeddedAssets);
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(request) });
 
@@ -179,6 +474,12 @@ export function createFetch(embeddedAssets = null) {
     if (url.pathname === '/api/trigger') {
       if (request.method !== 'POST') return json(request, { ok: false, error: 'method_not_allowed' }, 405);
       return handleTrigger(request, env);
+    }
+
+    if (url.pathname === '/api/reply') {
+      if (request.method === 'POST') return handleReplyPost(request, env);
+      if (request.method === 'GET') return handleReplyGet(request, env);
+      return json(request, { ok: false, error: 'method_not_allowed' }, 405);
     }
 
     return json(request, { ok: false, error: 'not_found' }, 404);

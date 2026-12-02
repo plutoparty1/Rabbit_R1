@@ -1,13 +1,13 @@
 {
   "name": "r1-grok-remote",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Rabbit R1 Creation: one-touch remote that wakes a Grok Bot webhook routine through a Cloudflare Worker proxy.",
+  "description": "Rabbit R1 Creation: two-way voice assistant for the Team Kangrok Grok bots.",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "node --check src/worker.js && node --check dist/app.mjs && node --check scripts/make-qr.mjs && node --check scripts/build.mjs",
-    "test": "node --test tests/worker.test.mjs",
+    "check": "node --check src/worker.js && node --check dist/app.mjs && node --check dist/speakers.mjs && node --check scripts/make-qr.mjs && node --check scripts/build.mjs",
+    "test": "node --test --test-concurrency=1 tests/worker.test.mjs tests/ui.test.mjs",
     "dev": "wrangler dev --port 8792",
     "deploy": "wrangler deploy"
   },

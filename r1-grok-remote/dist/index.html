@@ -3,38 +3,68 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=240, height=282, initial-scale=1.0, user-scalable=no">
-  <title>Grok Bot 리모컨</title>
+  <link rel="icon" href="data:,">
+  <title>팀강록 음성</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <main id="app">
     <header>
-      <span class="brand">GROK BOT</span>
+      <span class="brand">팀강록</span>
       <span id="conn" class="dot" aria-hidden="true"></span>
       <button id="ping" class="mini" type="button" aria-label="연결 테스트">핑</button>
       <button id="gear" class="mini" type="button" aria-label="PIN 설정">⚙</button>
     </header>
 
-    <section id="cards" aria-label="동작 선택">
-      <button class="card" type="button" data-action="voice">
-        <span class="ico" aria-hidden="true">🎤</span>
-        <span class="txt"><b>자유 음성 지시</b><small>길게 눌러 말하기</small></span>
-      </button>
-      <button class="card" type="button" data-action="briefing">
-        <span class="ico" aria-hidden="true">📅</span>
-        <span class="txt"><b>오늘 일정·메일 브리핑</b><small>한 번 눌러 요청</small></span>
-      </button>
-      <button class="card" type="button" data-action="check">
-        <span class="ico" aria-hidden="true">🏠</span>
-        <span class="txt"><b>새 매물·이벤트 체크</b><small>한 번 눌러 요청</small></span>
-      </button>
+    <section id="stage">
+      <div id="idleView" class="view">
+        <button id="call" class="call" type="button">
+          <span class="call-orb" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="54" height="54">
+              <ellipse cx="22" cy="16" rx="6" ry="11" fill="#fff"/>
+              <ellipse cx="42" cy="16" rx="6" ry="11" fill="#fff"/>
+              <circle cx="32" cy="38" r="16" fill="#fff"/>
+              <circle cx="26" cy="36" r="2.2" fill="#9a2c00"/>
+              <circle cx="38" cy="36" r="2.2" fill="#9a2c00"/>
+              <path d="M28.5 42c1.6 1.5 5.4 1.5 7 0" fill="none" stroke="#9a2c00" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <b>그록 호출</b>
+          <small>길게 눌러 말하기</small>
+        </button>
+      </div>
+
+      <div id="waitView" class="view" hidden>
+        <div class="wait-orb" aria-hidden="true"></div>
+        <p id="waitText">팀강록이 답변 중...</p>
+        <div class="row">
+          <button id="waitCancel" type="button">취소</button>
+          <button id="waitRetry" type="button" hidden>다시 요청</button>
+        </div>
+      </div>
+
+      <div id="replyView" class="view" hidden>
+        <div id="speakerRow">
+          <div id="avatar" class="avatar"></div>
+          <div class="speaker-meta">
+            <b id="speakerName"></b>
+            <span id="speakerBadge" class="badge"></span>
+            <span id="wave" class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          </div>
+        </div>
+        <div id="replyText" tabindex="0" role="log" aria-live="polite"></div>
+        <div class="row">
+          <button id="replay" type="button">다시 듣기</button>
+          <button id="stopSpeak" type="button">정지</button>
+        </div>
+      </div>
     </section>
 
     <footer id="status" role="status" aria-live="polite" data-state="idle">연결 확인 중…</footer>
 
     <div id="textModal" class="modal" hidden>
-      <label for="textInput">그록 봇에게 지시</label>
-      <textarea id="textInput" maxlength="500" placeholder="지시할 내용을 입력하세요"></textarea>
+      <label for="textInput">팀강록에게 말하기</label>
+      <textarea id="textInput" maxlength="500" placeholder="말할 내용을 입력하세요"></textarea>
       <div class="row">
         <button id="textCancel" type="button">취소</button>
         <button id="textSend" type="button" class="primary">전송</button>
@@ -50,6 +80,8 @@
         <button id="pinSave" type="button" class="primary">저장</button>
       </div>
     </div>
+
+    <audio id="player" preload="auto" playsinline></audio>
   </main>
   <script type="module" src="app.mjs"></script>
 </body>

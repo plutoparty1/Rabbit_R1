@@ -1,15 +1,15 @@
-# R1 Grok Remote — 그록 봇 호출 리모컨
+# R1 Grok Remote — 팀강록 음성 호출
 
-rabbit r1의 **Creation**으로 그록 봇의 Webhook 루틴을 깨우는 원터치 리모컨입니다. 240×282 화면에 맞췄고, 순정 rabbitOS 그대로 사용합니다.
+rabbit r1의 **Creation**으로 팀강록 그록 봇과 양방향 음성으로 이야기합니다. 240×282 화면에 맞췄고, 순정 rabbitOS 그대로 사용합니다. 화면에는 **그록 호출**만 남깁니다.
 
-| 동작 | 입력 | 그록 봇에 보내는 내용 |
-|---|---|---|
-| 🎤 자유 음성 지시 | 사이드 버튼 **길게 누르기**(말하고 놓기) 또는 카드 선택 후 버튼/탭 | 인식된 문장 (`action: "voice"`) |
-| 📅 오늘 일정·메일 브리핑 | 카드 선택 후 `sideClick` 또는 탭 | `오늘 일정과 중요 이메일 브리핑해줘` |
-| 🏠 새 매물·이벤트 체크 | 카드 선택 후 `sideClick` 또는 탭 | `경기 광주 새 매물·경매와 오늘 참여 가능한 이벤트 체크해줘` |
+| 동작 | 입력 |
+|---|---|
+| 그록 호출 | 사이드 버튼 **길게 누르기**(말하고 놓기), 한 번 누르기(`sideClick`), 또는 화면의 호출 버튼 |
+| 답변 본문 이동 | 휠 `scrollUp` / `scrollDown`, 또는 본문을 손가락으로 스크롤 |
+| 다시 듣기 / 정지 | 답변 화면의 버튼. 탭은 오디오 자동재생 제한을 푸는 제스처로도 쓰입니다 |
 
-- 휠(`scrollUp`/`scrollDown`)로 카드를 고르고, 사이드 버튼 한 번(`sideClick`)이나 카드를 탭해서 실행합니다.
-- 하단 상태 바에 `전송 중…` → `전송 완료 ✓ 그록 봇 채팅 확인` 또는 오류 이유가 표시됩니다. 결과는 R1이 아니라 **그록 봇 채팅**으로 옵니다.
+- 말하면 Worker가 `requestId`와 `callbackUrl`을 그록 웹훅에 함께 보냅니다. 화면은 `팀강록이 답변 중...`을 보여 주며 `GET /api/reply?id=`를 약 1.2초마다 확인합니다.
+- 답변이 오면 말한 강록의 아바타·이름 배지와 본문이 뜨고, 소리로 읽습니다. `audioBase64`가 있으면 그 오디오를 재생하고, 없으면 한국어 `speechSynthesis`를 씁니다.
 - 헤더의 **핑** 버튼은 Worker·PIN·시크릿 설정만 확인하며 그록 봇을 호출하지 않습니다. **⚙** 버튼은 PIN 입력용입니다.
 - 음성 인식은 R1 기본 음성 브리지(`CreationVoiceHandler`)를 쓰고, 없으면(데스크톱 미리보기 등) 글자 입력창으로 자동 전환됩니다.
 
@@ -18,7 +18,9 @@ rabbit r1의 **Creation**으로 그록 봇의 Webhook 루틴을 깨우는 원터
 그록 봇 Webhook은 CORS 사전 요청(OPTIONS)에 `Access-Control-Allow-Origin`을 돌려주지 않아서 R1 WebView나 GitHub Pages에서 `fetch()`로 직접 호출할 수 없습니다. 그래서 이 Worker가 화면(`dist/`)을 제공하고 `/api/trigger`를 서버에서 대신 호출합니다. **Webhook 시크릿은 호스트 시크릿(ChatGPT Sites의 Site Settings 또는 Cloudflare 시크릿)에만 있고 저장소·QR·R1 기기·`.openai/hosting.json`에는 들어가지 않습니다.**
 
 ```
-R1 Creation (dist/) ──same-origin──▶ Worker /api/trigger ──Bearer 시크릿──▶ 그록 봇 Webhook
+R1 ── /api/trigger (requestId, callbackUrl) ──▶ 그록 웹훅
+그록 봇 ── POST /api/reply ──▶ Worker 저장 (약 10분)
+R1 ── GET /api/reply?id= ──▶ 아바타 · 본문 · 음성 재생
 ```
 
 ## 배포
@@ -33,7 +35,7 @@ ChatGPT Sites는 `dist/server/index.js`의 `fetch(request, env, ctx)`로 정적 
 node scripts/build.mjs   # 또는 npm run build
 ```
 
-`dist/`의 `index.html`, `style.css`, `app.mjs`와 그 밖의 정적 파일을 `dist/server/assets.mjs`에 넣고, `dist/server/index.js`가 `env.ASSETS` 없이도 `/`, `/app.mjs`, `/style.css`와 `/api/health`, `/api/trigger`를 제공합니다. `dist/server/`는 생성 파일이라 Git에 올리지 않습니다.
+`dist/`의 `index.html`, `style.css`, `app.mjs`, `speakers.mjs`와 그 밖의 정적 파일을 `dist/server/assets.mjs`에 넣습니다. `dist/server/index.js`는 그 임베드 파일을 **빈 `env.ASSETS`보다 먼저** 제공하고 `/api/health`, `/api/trigger`, `/api/reply`를 처리합니다. ChatGPT Sites는 KV 바인딩 없이 빈 `env.ASSETS`를 넣으므로, 답변 저장은 `caches.default`(합성 URL)와 메모리 `Map`을 함께 씁니다. `dist/server/`는 생성 파일이라 Git에 올리지 않습니다.
 
 Site Settings에는 `GROK_WEBHOOK_SECRET`만 넣으면 됩니다. Webhook 주소가 비어 있으면 코드의 기본 공개 주소를 사용합니다. 리모컨 PIN을 쓰려면 `REMOTE_PIN`도 넣고, 다른 Webhook으로 바꿀 때만 `GROK_WEBHOOK_URL`을 넣으세요.
 
@@ -59,7 +61,7 @@ npx wrangler secret put REMOTE_PIN            # (선택) 리모컨 PIN. 설정�
 npx wrangler deploy
 ```
 
-출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.0.0"}`가 보이면 정상입니다.
+출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.1.0"}`가 보이면 정상입니다.
 
 ### 3. QR 만들기 → R1에서 스캔
 
@@ -81,7 +83,7 @@ QR JSON 형식(`docs/install-creation.example.json`):
 {
   "title": "Grok Bot",
   "url": "https://r1-grok-remote.YOUR-SUBDOMAIN.workers.dev/?v=20261202",
-  "description": "그록 봇 호출 리모컨: 음성 지시, 일정·메일 브리핑, 매물·이벤트 체크",
+  "description": "팀강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다",
   "iconUrl": "",
   "themeColor": "#FE5000"
 }
@@ -96,10 +98,12 @@ QR JSON 형식(`docs/install-creation.example.json`):
 | 경로 | 설명 |
 |---|---|
 | `GET /api/health` | `{ ok, webhookConfigured, pinRequired, version }` (PIN 없이 조회 가능, 시크릿 값은 노출 안 함) |
-| `POST /api/trigger` | 본문 `{ action: "voice"\|"briefing"\|"check"\|"ping", text }` → 그록 Webhook으로 `{ action, text, source: "rabbit-r1", sentAt }` 전달. 성공 `{ ok: true, status, action }`, 실패 `{ ok: false, error }` |
+| `POST /api/trigger` | 본문 `{ action: "voice"\|"briefing"\|"check"\|"ping", text, requestId? }`. `voice`/`briefing`/`check`는 그록 Webhook으로 `{ action, text, source: "rabbit-r1", sentAt, requestId, callbackUrl }`를 보내고 `{ ok, status, action, requestId }`를 돌려줍니다. `requestId`가 없거나 형식이 아니면 서버가 만듭니다. `callbackUrl`은 요청 출처의 `/api/reply`입니다. `ping`은 업스트림을 호출하지 않습니다. |
+| `POST /api/reply` | 그록 봇 콜백. `Authorization: Bearer <GROK_WEBHOOK_SECRET>` 또는 raw body의 HMAC-SHA256(`X-Webhook-Signature-256`, hex 또는 `sha256=`). 본문 `{ id, speaker, speakerName, text, audioBase64?, audioMime? }`. 약 10분 보관하고 `latest`도 갱신합니다. |
+| `GET /api/reply?id=<requestId>` | 대기 중 `{ ok: true, status: "pending" }`, 도착 후 `{ ok: true, status: "ready", reply }`. `?latest=1`은 가장 최근 답변입니다. `REMOTE_PIN`이 있으면 `X-Remote-Pin`이 필요합니다. |
 | `OPTIONS /api/*` | CORS 사전 요청. `https://plutoparty1.github.io`만 허용(같은 출처 호스팅은 CORS 불필요) |
 
-그록 쪽 응답을 기다리는 제한 시간은 12초(`AbortController`)입니다.
+R1 화면은 음성 호출만 보여 줍니다. `briefing`/`check`는 예전 클라이언트용으로 Worker에 남아 있습니다. 그록 웹훅을 기다리는 시간은 12초이고, 답변 폴링은 약 90초 뒤 타임아웃됩니다.
 
 ## R1 WebView 안정성 규칙 (그대로 지켜 주세요)
 
@@ -120,4 +124,5 @@ npm run dev     # 로컬 Worker + 정적 화면 (http://localhost:8792)
 ## 보안 메모
 
 - 저장소에는 시크릿이 없습니다. Cloudflare는 `wrangler secret put`, ChatGPT Sites는 Site Settings의 `GROK_WEBHOOK_SECRET`으로만 등록하세요. `.openai/hosting.json`은 커밋하지 마세요. 키가 노출됐다면 그록 봇에서 Webhook 키를 재발급한 뒤 시크릿을 다시 넣으세요.
-- PIN 검증은 상수 시간 비교지만 별도 횟수 제한은 없으므로 PIN은 충분히 길게(6자리 이상) 설정하세요. 필요하면 Cloudflare 대시보드의 Rate limiting 규칙을 `/api/trigger`에 추가하세요.
+- PIN 검증은 상수 시간 비교지만 별도 횟수 제한은 없으므로 PIN은 충분히 길게(6자리 이상) 설정하세요. 필요하면 Cloudflare 대시보드의 Rate limiting 규칙을 `/api/trigger`와 `/api/reply`에 추가하세요.
+- 답변 본문과 오디오는 메모리와 Cache API에 약 10분만 남습니다. 시크릿은 저장하지 않습니다.
