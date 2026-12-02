@@ -337,7 +337,7 @@ Node 테스트는 핵심 로직·OAuth·Spotify·가사 매칭·벅스·음성 �
 | 과거 r6 사용자 실기 보고 | 로그인 유지·휠 입력·가사 자유 탐색 및 따라가기·재생 버튼 표시 |
 | 추가 확인 필요 | 최신 WebView 전체 흐름·r7 탭 설정 실기·다중 사용자 공유·기기별 볼륨; r1 녹음 디코딩·로컬 Whisper 속도와 정확도·음성 요청의 Spotify 재생 |
 
-소스 UI 버전은 `20261025-r35`입니다. 자신의 배포 버전은 기기 확인에서 확인합니다. [로컬 음성 검증 기록](docs/local-voice-verification.md)은 사용자 보고·PC 실제 모델 시험·미완료 r1 시험을 구분합니다. [verification.json](docs/verification.json)은 2026-10-08 기준 과거 기록이며 신규 인증 결과가 아닙니다. 상세 구현·시험 기록은 [기존 한국어 문서 보관본](docs/archive/README.2026-10-18.ko.md)에 보존했습니다.
+소스 UI 버전은 `20261202-r36`입니다. 자신의 배포 버전은 기기 확인에서 확인합니다. [로컬 음성 검증 기록](docs/local-voice-verification.md)은 사용자 보고·PC 실제 모델 시험·미완료 r1 시험을 구분합니다. [verification.json](docs/verification.json)은 2026-10-08 기준 과거 기록이며 신규 인증 결과가 아닙니다. 상세 구현·시험 기록은 [기존 한국어 문서 보관본](docs/archive/README.2026-10-18.ko.md)에 보존했습니다.
 
 ## 라이선스
 

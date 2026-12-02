@@ -1,10 +1,11 @@
 // 모든 입력은 같은 명령 함수로 모으고 Spotify의 실제 응답으로 화면을 갱신합니다.
 import { normalizePlayer, progressAt, swipeAction, parseLrc, currentLine } from './core.mjs?v=20261025-r35';
-import { SpotifyClient, getLyrics, getSessionMode, setSessionMode } from './spotify.mjs?v=20261025-r35';
-import { t, getLocale, createStaticTranslator } from './i18n.mjs?v=20261025-r35';
-import { VoiceController, createKeylessTranscriber, keylessVoiceMessage } from './voice.mjs?v=20261025-r35';
-import { LocalSpeechProbe } from './local-speech.mjs?v=20261025-r35';
+import { SpotifyClient, getLyrics, getSessionMode, setSessionMode } from './spotify.mjs?v=20261202-r36';
+import { t, getLocale, createStaticTranslator } from './i18n.mjs?v=20261202-r36';
+import { VoiceController, createKeylessTranscriber, keylessVoiceMessage } from './voice.mjs?v=20261202-r36';
+import { LocalSpeechProbe } from './local-speech.mjs?v=20261202-r36';
 import { createScreenWakeLock } from './screen-wake.mjs?v=20261025-r35';
+import { clampTimerDelay, isBenignRejection, resolveViewportHeight, shouldCancelInputEvent, shouldPreloadVoiceResources } from './r1-runtime.mjs?v=20261202-r36';
 const applyStaticLocale = createStaticTranslator(document);
 import { setupPairing } from './pair-device.mjs?v=20261025-r35';
 applyStaticLocale(getLocale());
@@ -19,13 +20,14 @@ let voiceModelPhase = 'initializing', voiceModelPhaseStarted = 0, voiceModelProg
 let voiceMicrophonePhase = 'idle', voiceMicrophoneMessage = '', voiceMicrophoneRetry = false;
 let voiceMicrophoneStarted = 0, voiceTranscriptionStarted = 0, voiceDrainStarted = 0, voiceWaitTimer = null;
 let voicePreparationStopped = false;
+let voiceResourcesWanted = false;
 let voiceRecordingTimer = null, voiceRecordingStarted = 0;
 let player = normalizePlayer(null), sampledAt = performance.now(), busy = false, stale = false;
 let screen = 'player', pollTimer, revision = 0, lastAction = -Infinity;
 let volumeTarget = null, volumeDevice = null, volumeTimer;
 let wheelCount = 0, lastScroll = null;
 let lyricControlsTimer;
-let resumeTimer, viewportTimer, suspended = false;
+let resumeTimer, viewportTimer, progressTimer, suspended = false, latchedHeight = 0;
 let lines = [], activeLine = -1, lyricRevision = 0, following = true, gesture = null, lyricGesture = null, suppressTapUntil = 0, longPressed = false;
 const time = value => `${Math.floor(value / 60000)}:${String(Math.floor(value / 1000) % 60).padStart(2, '0')}`;
 const screenWake = createScreenWakeLock({ onChange(status) {
@@ -36,10 +38,17 @@ const screenWake = createScreenWakeLock({ onChange(status) {
 
 // 기기 전체 높이가 아니라 실제로 보이는 WebView 높이에 화면을 맞춥니다.
 function fitViewport() {
-  // 백그라운드 전환 중의 0 높이는 마지막 정상 화면 크기를 덮어쓰지 않습니다.
+  // 백그라운드 전환 중의 0 높이와 1px 레이아웃 메아리는 마지막 정상 화면 크기를 덮어쓰지 않습니다.
   const visibleHeight = window.visualViewport?.height ?? innerHeight;
-  if (document.hidden || !Number.isFinite(innerHeight) || innerHeight <= 0 || !Number.isFinite(visibleHeight) || visibleHeight <= 0) return;
-  const height = Math.max(1, Math.floor(Math.min(innerHeight, visibleHeight)));
+  const cssHeight = Number.parseFloat(document.documentElement.style.getPropertyValue('--app-height'));
+  const height = resolveViewportHeight({
+    hidden: document.hidden, innerHeight, visibleHeight,
+    cssHeight: Number.isFinite(cssHeight) ? cssHeight : null,
+    latched: latchedHeight || null,
+  });
+  if (!Number.isFinite(height) || height <= 0) return;
+  latchedHeight = height;
+  if (cssHeight === height) return;
   document.documentElement.style.setProperty('--app-height', height + 'px');
   document.documentElement.classList.toggle('compact', height < 360);
   $('viewport-status').textContent = t('표시 영역: {width}×{height}', getLocale(), { width: innerWidth, height });
@@ -105,16 +114,18 @@ async function refreshPlayer() {
     if (request !== revision) return;
     const changed = next.id !== player.id;
     player = next; sampledAt = performance.now(); stale = false; render();
-    if (changed && screen === 'lyrics') loadLyrics();
+    if (changed && screen === 'lyrics') loadLyrics().catch(() => {});
   } catch (error) {
     if (request !== revision) return;
     stale = true; controls();
     status(client.connected ? t('연결을 확인해 주세요.') : t('로그인이 필요합니다.'), t(error.message));
     if (client.connected) status(error.retryAfter ? t('잠시 후 다시 연결합니다.') : t('연결 끊김 · 마지막 정보'), t(error.message));
     $('auth-message').textContent = t(error.message);
-    delay = error.retryAfter ? error.retryAfter * 1000 : 10000;
+    delay = clampTimerDelay(error.retryAfter ? error.retryAfter * 1000 : 10000);
   } finally {
-    if (request === revision && client.connected && !document.hidden && !suspended && !voiceController?.active) pollTimer = setTimeout(refreshPlayer, delay);
+    if (request === revision && client.connected && !document.hidden && !suspended && !voiceController?.active) {
+      pollTimer = setTimeout(() => { refreshPlayer().catch(() => {}); }, clampTimerDelay(delay));
+    }
   }
 }
 
@@ -243,7 +254,7 @@ const surface = $('art-button');
 surface.addEventListener('pointerdown', event => {
   if (gesture || !event.isPrimary) { gesture = null; return; }
   gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now() };
-  surface.setPointerCapture?.(event.pointerId);
+  capturePointer(surface, event.pointerId);
 });
 surface.addEventListener('pointerup', event => {
   const start = gesture; gesture = null;
@@ -259,7 +270,7 @@ lyricSurface.addEventListener('pointerdown', event => {
   if (lyricGesture || !event.isPrimary || event.target.closest('input, label, button, a')) { lyricGesture = null; return; }
   suppressTapUntil = 0;
   lyricGesture = { id: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now(), inLines: $('lyrics-lines').contains(event.target) };
-  lyricSurface.setPointerCapture?.(event.pointerId);
+  capturePointer(lyricSurface, event.pointerId);
 });
 lyricSurface.addEventListener('pointermove', event => {
   if (lyricGesture?.id === event.pointerId && lyricGesture.inLines && Math.abs(event.clientY - lyricGesture.y) >= 8) stopFollowing();
@@ -464,7 +475,11 @@ voiceController = new VoiceController({ client, onChange: renderVoice, transcrib
   canStart: () => startupReady && client.connected && !busy && !document.hidden && !suspended && ['player', 'lyrics'].includes(screen),
   deviceId: () => player.deviceId || undefined,
 });
+function rabbitCreationHost() {
+  return Boolean(window.creationStorage) || typeof window.closeWebView !== 'undefined' || typeof window.CreationVoiceHandler !== 'undefined';
+}
 function prepareVoiceStartup(retry = false) {
+  voiceResourcesWanted = true;
   if (!startupReady || !client.connected || voicePreparationStopped || document.hidden || suspended) return;
   if (!localSpeech.supported) {
     voiceModelError = t(keylessVoiceMessage({ code: 'unsupported' }));
@@ -503,14 +518,18 @@ $('voice-enable').onclick = () => void prepareVoiceStartup(true);
 $('voice-open').onclick = () => { if (openVoice() && (voiceMicrophoneRetry || voiceModelError)) void prepareVoiceStartup(true); };
 $('voice-cancel').onclick = closeVoice;
 const voiceButton = $('voice-record');
+function capturePointer(element, id) {
+  try { element.setPointerCapture?.(id); } catch { /* 구형 WebView는 캡처 거부로 제스처를 끝내면 안 됩니다. */ }
+}
 voiceButton.addEventListener('pointerdown', event => {
   if (!event.isPrimary || event.button !== 0 || voiceController.active) return;
-  event.preventDefault(); voicePointer = event.pointerId;
-  voiceButton.setPointerCapture?.(event.pointerId); beginVoiceCapture();
+  // 터치 계열 이벤트의 preventDefault는 래빗 WebView를 몇 초 뒤 종료시킵니다.
+  voicePointer = event.pointerId;
+  capturePointer(voiceButton, event.pointerId); beginVoiceCapture();
 });
 voiceButton.addEventListener('pointerup', event => {
   if (event.pointerId !== voicePointer) return;
-  event.preventDefault(); voicePointer = null; voiceController.release();
+  voicePointer = null; voiceController.release();
 });
 voiceButton.addEventListener('pointercancel', () => { voicePointer = null; voiceController.cancel(); });
 voiceButton.addEventListener('lostpointercapture', () => {
@@ -554,7 +573,8 @@ function scrollInput(direction, source) {
 for (const [event, direction] of [['scrollUp', -1], ['scrollDown', 1]]) window.addEventListener(event, () => scrollInput(direction, 'rabbit'), { capture: true });
 window.addEventListener('wheel', event => {
   if (!event.deltaY || event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) || editingText(event.target)) return;
-  event.preventDefault(); scrollInput(event.deltaY < 0 ? -1 : 1, 'wheel');
+  if (shouldCancelInputEvent(event)) event.preventDefault();
+  scrollInput(event.deltaY < 0 ? -1 : 1, 'wheel');
 }, { passive: false, capture: true });
 document.addEventListener('keydown', event => {
   if (voiceOpen) {
@@ -637,12 +657,18 @@ $('disconnect').onclick = async () => {
   catch { $('auth-message').textContent = t('저장소 접근에 실패했습니다. 다시 시도해 주세요.'); }
 };
 // 앱을 떠날 때 대기 입력과 이전 응답을 무효화하여 숨겨진 화면의 갱신을 중단합니다.
+function syncProgressClock() {
+  if (document.hidden || suspended) { clearInterval(progressTimer); progressTimer = null; return; }
+  if (progressTimer !== null) return;
+  progressTimer = setInterval(() => { if (!document.hidden && !suspended) tick(); }, 200);
+}
 function suspend() {
   suspended = true; revision++; lyricRevision++;
   closeVoice(); clearTimeout(longPressReset); longPressed = false;
   voiceController?.releaseMicrophone();
   for (const timer of [pollTimer, volumeTimer, resumeTimer, viewportTimer]) clearTimeout(timer);
   pollTimer = null; volumeTarget = null; gesture = null; lyricGesture = null;
+  syncProgressClock();
 }
 
 // 복귀 직후 WebView 크기가 늦게 돌아오거나 resize가 생략되어도 1초 안에서 재확인합니다.
@@ -658,8 +684,9 @@ function recoverViewport(attempt = 0) {
 function resume() {
   updateLocale();
   if (document.hidden) return;
-  suspended = false; recoverViewport();
-  void prepareVoiceStartup();
+  suspended = false; recoverViewport(); syncProgressClock();
+  // 재생만 하는 동안에는 래빗에서 Whisper·마이크를 다시 올리지 않습니다.
+  if (voiceResourcesWanted) void prepareVoiceStartup();
   clearTimeout(resumeTimer);
   resumeTimer = setTimeout(async () => {
     if (document.hidden || suspended) return;
@@ -726,7 +753,13 @@ async function start() {
     };
     startupReady = true;
     $('storage-status').textContent = client.connected ? t(client.storage.notice) : t('로그인 정보를 복원하지 못했습니다. 기기 저장소와 연결 상태를 확인해 주세요.');
-    render(); void prepareVoiceStartup(); await refreshPlayer();
+    render();
+    const preloadVoice = shouldPreloadVoiceResources({
+      deviceMemory: navigator.deviceMemory, innerWidth, userAgent: navigator.userAgent,
+      rabbitCreation: rabbitCreationHost(),
+    });
+    if (preloadVoice) void prepareVoiceStartup();
+    await refreshPlayer();
     if (!client.connected) show('settings');
     if (!client.connected && client.authorizationPending) {
       show('settings');
@@ -749,5 +782,8 @@ function updateLocale() {
 window.addEventListener('languagechange', updateLocale);
 window.addEventListener('focus', updateLocale);
 window.addEventListener('pageshow', updateLocale);
-setInterval(() => { if (!document.hidden) tick(); }, 200);
+window.addEventListener('unhandledrejection', event => {
+  if (isBenignRejection(event.reason)) event.preventDefault();
+});
+syncProgressClock();
 start();

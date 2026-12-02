@@ -5,6 +5,7 @@ const root = new URL('../', import.meta.url);
 const types = { 'index.html': 'text/html', 'style.css': 'text/css', 'app.mjs': 'text/javascript', 'core.mjs': 'text/javascript', 'spotify.mjs': 'text/javascript' };
 const assets = {};
 types['i18n.mjs'] = 'text/javascript';
+types['r1-runtime.mjs'] = 'text/javascript';
 types['voice.mjs'] = 'text/javascript';
 types['screen-wake.mjs'] = 'text/javascript';
 types['rabbit-test.html'] = 'text/html';

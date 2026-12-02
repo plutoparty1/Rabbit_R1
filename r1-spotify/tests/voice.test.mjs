@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { VoiceController, exactVoiceTrack, MAX_RECORDING_MS, RECORDER_START_TIMEOUT_MS, PLAYBACK_CONFIRM_TIMEOUT_MS, PLAYBACK_CONFIRM_INTERVAL_MS, createKeylessTranscriber } from '../dist/voice.mjs';
+import { VoiceController, exactVoiceTrack, MAX_RECORDING_MS, RECORDER_START_TIMEOUT_MS, PLAYBACK_CONFIRM_TIMEOUT_MS, PLAYBACK_CONFIRM_INTERVAL_MS, createKeylessTranscriber, recorderTimeslice } from '../dist/voice.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
@@ -1003,6 +1003,28 @@ test('teardown during a prepared hold closes the source and cannot silently rear
   assert.equal(f.controller.active, false); assert.equal(f.controller.microphonePreparing, false);
   assert.equal(f.controller.preparationState.phase, 'idle'); assert.equal(f.recorders.length, 1);
   assert.equal(f.localCalls.filter(call => call[0] === 'audio').length, 0); assert.equal(f.timers.size, 0);
+});
+
+test('Android startup recording does not use a timeslice and pauses off the start stack', async () => {
+  assert.equal(recorderTimeslice('Mozilla/5.0 (Linux; Android 13; Rabbit R1) AppleWebKit/537.36'), undefined);
+  assert.equal(recorderTimeslice('Mozilla/5.0 (X11; Linux x86_64)'), 250);
+  const f = startupFixture();
+  f.controller.userAgent = 'Mozilla/5.0 (Linux; Android 13; Rabbit R1)';
+  let slice = 'unset', started = false;
+  const Recorder = f.controller.Recorder;
+  f.controller.Recorder = class extends Recorder {
+    start(value) {
+      slice = value; started = true; super.start(value);
+      assert.equal(this.state, 'recording');
+    }
+  };
+  const preparation = f.controller.prepareMicrophone();
+  await tick();
+  assert.equal(started, true);
+  assert.equal(await preparation, true);
+  assert.equal(slice, undefined);
+  assert.equal(f.recorders[0].state, 'paused');
+  f.controller.releaseMicrophone();
 });
 
 test('a stale startup grant cannot replace or mute a newer prepared source', async () => {

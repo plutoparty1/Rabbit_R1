@@ -91,4 +91,29 @@ sessionStorage.clear(); await reopened.init(); assert.equal(reopened.connected, 
 // 손상된 저장값이 있으면 로그인 화면으로 돌아가며 앱 실행을 중단하지 않습니다.
 secureValues.set('r1_spotify_tokens_v1', 'invalid-base64');
 await reopened.init(); assert.equal(reopened.connected, false);
+const connected = { access_token: 'access-test', refresh_token: 'refresh-test', clientId: 'a'.repeat(32), expiresAt: Date.now() + 60000 };
+const noContent = new SpotifyClient({ redirectUri: 'http://127.0.0.1:8791/', storage, fetcher: async () => new Response(null, { status: 204 }) });
+noContent.tokens = connected;
+assert.equal(await noContent.player(), null);
+for (const [header, expected] of [['999999999', 120], ['Wed, 21 Oct 2015 07:28:00 GMT', 30]]) {
+  const limited = new SpotifyClient({
+    redirectUri: 'http://127.0.0.1:8791/', storage,
+    fetcher: async () => new Response(null, { status: 429, headers: { 'Retry-After': header } }),
+  });
+  limited.tokens = connected;
+  await assert.rejects(() => limited.player(), error => error.retryAfter === expected);
+}
+const unhandled = [];
+const onUnhandled = reason => unhandled.push(reason);
+process.on('unhandledRejection', onUnhandled);
+let rejectLate;
+window.creationStorage.secure.getItem = () => new Promise((_, reject) => { rejectLate = reject; });
+sessionStorage.clear();
+const slow = new SpotifyClient({ redirectUri: 'http://127.0.0.1:8791/', fetcher });
+await slow.init();
+assert.equal(slow.connected, false);
+rejectLate(new Error('late storage failure'));
+await new Promise(resolve => setTimeout(resolve, 20));
+process.off('unhandledRejection', onUnhandled);
+assert.equal(unhandled.length, 0);
 console.log('OAuth 상태·PKCE·토큰 갱신·기기 로그인 복원·허용 명령·요청 제한 검사 통과');

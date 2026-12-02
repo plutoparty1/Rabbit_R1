@@ -148,6 +148,16 @@ test('대체 제공처의 빈 문자열은 가사 없음으로 반환합니다.'
   assert.equal(await getLyrics(player), null);
 });
 
+test('너무 긴 가사는 래빗 화면이 만들 수 있는 길이로 줄어듭니다.', async t => {
+  const huge = Array.from({ length: 1000 }, (_, index) => `[00:${String(index % 60).padStart(2, '0')}.00]줄 ${index}`).join('\n');
+  mockRequests(t, [{ body: { ...record, syncedLyrics: huge, plainLyrics: '가'.repeat(50000) } }]);
+  const result = await getLyrics(player, 'en');
+  assert.ok(result.syncedLyrics.split(/\n/).length <= 400);
+  assert.ok(result.syncedLyrics.length <= 20000);
+  assert.ok(result.plainLyrics.length <= 20000);
+  assert.match(result.syncedLyrics, /^\[00:00\.00\]줄 0/);
+});
+
 test('브라우저 보안 설정이 대체 제공처의 연결을 허용합니다.', async () => {
   const html = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
   const policy = html.match(/Content-Security-Policy" content="([^"]+)"/)[1];

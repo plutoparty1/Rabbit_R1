@@ -1,4 +1,5 @@
 import { rankSongCandidates } from './song-request.mjs?v=20261025-r27';
+import { boundLyricText, clampRetrySeconds } from './r1-runtime.mjs?v=20261202-r36';
 
 // Only the non-secret device choice is persisted for shared-device sessions.
 const MODE_KEY = 'r1_spotify_device_mode';
@@ -21,8 +22,12 @@ export async function setSessionMode(mode) {
 // 래빗 저장소가 응답하지 않아도 로그인 화면과 콜백 처리가 멈추지 않도록 제한합니다.
 async function secureCall(operation) {
   let timer;
+  // The timeout can win while the storage call is still pending. A later
+  // rejection must not become an unhandled rejection on the WebView.
+  const pending = Promise.resolve().then(operation);
+  pending.catch(() => {});
   try {
-    return await Promise.race([operation(), new Promise((_, reject) => {
+    return await Promise.race([pending, new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('래빗 보안 저장소가 응답하지 않습니다.')), 2000);
     })]);
   } finally { clearTimeout(timer); }
@@ -54,7 +59,7 @@ function tokenRecord(method, value) {
     try { opening = indexedDB.open('r1_spotify', 1); }
     catch (error) { finish(error); return; }
     opening.onupgradeneeded = () => opening.result.createObjectStore('tokens');
-    opening.onerror = () => finish(opening.error);
+    opening.onerror = event => { event?.preventDefault?.(); finish(opening.error); };
     opening.onblocked = () => finish(new Error('기기 저장소를 열 수 없습니다.'));
     opening.onsuccess = () => {
       database = opening.result;
@@ -64,7 +69,8 @@ function tokenRecord(method, value) {
         const store = transaction.objectStore('tokens');
         const request = method === 'put' ? store.put(value, TOKEN_KEY) : store[method](TOKEN_KEY);
         transaction.oncomplete = () => finish(null, request.result);
-        transaction.onabort = transaction.onerror = () => finish(transaction.error || new Error('기기 저장에 실패했습니다.'));
+        const failTransaction = event => { event?.preventDefault?.(); finish(transaction.error || new Error('기기 저장에 실패했습니다.')); };
+        transaction.onabort = transaction.onerror = failTransaction;
       } catch (error) { finish(error); }
     };
   });
@@ -249,7 +255,7 @@ export class SpotifyClient {
     if (generation !== this.generation) throw new Error('연결이 해제되었습니다.');
     if (response.status === 401 && retry) { await this.refresh(); return this.request(path, { method, retry: false, data, signal, cache }); }
     if (response.status === 429) {
-      const seconds = Math.max(1, Number(response.headers.get('Retry-After')) || 30);
+      const seconds = clampRetrySeconds(response.headers?.get?.('Retry-After'));
       this.blockedUntil = Date.now() + seconds * 1000;
       const error = new Error('Spotify 요청 제한입니다. 잠시 기다려 주세요.'); error.retryAfter = seconds; throw error;
     }
@@ -351,8 +357,10 @@ export class SpotifyClient {
 
 // 외부 응답에서 문자열 가사만 허용하여 손상된 값이 화면 처리를 중단하지 않도록 합니다.
 function lyricResult(value, source) {
-  const syncedLyrics = typeof value?.syncedLyrics === 'string' && value.syncedLyrics.trim() ? value.syncedLyrics : null;
-  const plainLyrics = typeof value?.plainLyrics === 'string' && value.plainLyrics.trim() ? value.plainLyrics : null;
+  const syncedRaw = typeof value?.syncedLyrics === 'string' && value.syncedLyrics.trim() ? value.syncedLyrics : null;
+  const plainRaw = typeof value?.plainLyrics === 'string' && value.plainLyrics.trim() ? value.plainLyrics : null;
+  const syncedLyrics = syncedRaw ? boundLyricText(syncedRaw) : null;
+  const plainLyrics = plainRaw ? boundLyricText(plainRaw) : null;
   const instrumental = value?.instrumental === true;
   return syncedLyrics || plainLyrics || instrumental ? { syncedLyrics, plainLyrics, instrumental, source } : null;
 }

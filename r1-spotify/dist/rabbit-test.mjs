@@ -262,7 +262,6 @@ $('speech-language').addEventListener('change', render);
 const hold = $('capture-hold');
 hold.addEventListener('pointerdown', event => {
   if (event.button !== 0 || busy || pointerId !== null) return;
-  event.preventDefault();
   pointerId = event.pointerId;
   counts.screen.press++;
   try { hold.setPointerCapture(pointerId); } catch {}
@@ -323,7 +322,11 @@ window.addEventListener('longPressEnd', () => {
 });
 window.addEventListener('sideClick', () => { counts.hardware.sideClick++; updateCapabilities(); });
 for (const [type, delta] of [['scrollUp', -72], ['scrollDown', 72]]) {
-  window.addEventListener(type, () => { counts.hardware[type]++; window.scrollBy({ top: delta, behavior: 'auto' }); });
+  window.addEventListener(type, () => {
+    counts.hardware[type]++;
+    try { window.scrollBy({ top: delta, behavior: 'auto' }); }
+    catch { window.scrollBy(0, delta); }
+  });
 }
 document.addEventListener('keydown', event => { if (event.key === 'Escape') cancelAll(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) cancelAll(); else updateCapabilities(); });

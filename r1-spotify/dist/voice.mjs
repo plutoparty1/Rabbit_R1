@@ -59,6 +59,16 @@ const serverMessages = {
   cancelled: '음성 요청이 취소되었습니다.',
 };
 const normalize = value => String(value || '').normalize('NFKC').toLocaleLowerCase('en-US').replace(/[\p{P}\p{Z}\s]/gu, '');
+// Timesliced WebM recording has crashed the R1 WebView's MediaRecorder.
+// Android records one container and emits it when the recorder stops.
+export function recorderTimeslice(userAgent = '') {
+  return /Android/i.test(userAgent) ? undefined : 250;
+}
+function startRecorder(recorder, userAgent = globalThis.navigator?.userAgent || '') {
+  const slice = recorderTimeslice(userAgent);
+  if (slice === undefined) recorder.start();
+  else recorder.start(slice);
+}
 
 // Keep public errors actionable without exposing model/runtime diagnostics.
 export function keylessVoiceMessage(error) {
@@ -218,7 +228,14 @@ export class VoiceController {
         };
         recorder.onstart = () => {
           if (!current()) return;
-          try { recorder.pause(); } catch { job.finish(false, failureMessage); }
+          // pause() inside the start callback crashes Android WebView's media
+          // stack, which closes the creation. Leave the start callback first.
+          const pauseRecorder = () => {
+            if (!current()) return;
+            try { recorder.pause(); } catch { job.finish(false, failureMessage); }
+          };
+          if (typeof queueMicrotask === 'function') queueMicrotask(pauseRecorder);
+          else pauseRecorder();
         };
         recorder.onpause = () => {
           if (!current()) return;
@@ -239,7 +256,7 @@ export class VoiceController {
           track.addEventListener?.('ended', invalidated, { once: true });
           job.endedListeners.push([track, invalidated]);
         }
-        recorder.start(250);
+        startRecorder(recorder, this.userAgent);
       } catch (error) { if (current()) job.finish(false, ['NotAllowedError', 'SecurityError'].includes(error.name) ? permissionMessage : failureMessage); }
     })();
     return job.promise;
@@ -366,7 +383,7 @@ export class VoiceController {
         this.discardMicrophone(stream);
         this.fail(session, '녹음을 시작하지 못했습니다. 버튼을 놓고 다시 눌러 주세요.');
       }, RECORDER_START_TIMEOUT_MS);
-      session.recorder.start(250);
+      startRecorder(session.recorder, this.userAgent);
     } catch (error) {
       if (this.current(session) && session.stream) this.discardMicrophone(session.stream);
       if (this.current(session)) this.fail(session, ['NotAllowedError', 'SecurityError'].includes(error.name)
