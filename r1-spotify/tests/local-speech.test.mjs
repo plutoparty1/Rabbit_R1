@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LocalSpeechProbe, resampleToMono16k } from '../dist/local-speech.mjs';
+import { LocalSpeechProbe, resampleToMono16k, resampleToMono16kCooperative } from '../dist/local-speech.mjs';
 import { createKeylessTranscriber } from '../dist/voice.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -511,6 +511,24 @@ test('resampling averages channels, linearly interpolates, clamps PCM, and caps 
   assert.throws(() => resampleToMono16k(decodedAudio({ value: NaN })), { code: 'invalid_audio' });
   assert.throws(() => resampleToMono16k(decodedAudio({ length: 48 })), { code: 'empty_audio' });
   assert.throws(() => resampleToMono16k(decodedAudio({ rate: 1000 })), { code: 'invalid_audio' });
+});
+
+test('cooperative resampling matches the sync filter and yields the main thread', async () => {
+  const stereo = decodedAudio({ rate: 48000, length: 48000, channels: 2, value: 0.5 });
+  let pauses = 0;
+  const cooperative = await resampleToMono16kCooperative(stereo, {
+    samplesPerTurn: 2048,
+    pause: async () => { pauses++; return true; },
+  });
+  assert.deepEqual(cooperative, resampleToMono16k(stereo));
+  assert.ok(pauses > 1);
+  let stopped = false;
+  const partial = await resampleToMono16kCooperative(stereo, {
+    samplesPerTurn: 2048,
+    pause: async () => { stopped = true; return false; },
+  });
+  assert.equal(partial, null);
+  assert.equal(stopped, true);
 });
 
 test('downsampling preserves speech-band audio and rejects aliasing at 44.1, 48 and 192 kHz', () => {

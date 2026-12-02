@@ -13,7 +13,7 @@ const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 
 
 // A minute caps a stuck button. Allow a second of recorder container rounding;
 // normal capture ends immediately when the user releases the button.
-export function resampleToMono16k(buffer) {
+function prepareResample(buffer) {
   const rate = buffer?.sampleRate, length = buffer?.length, channels = buffer?.numberOfChannels;
   if (!Number.isFinite(rate) || rate < 8000 || rate > 192000 || !Number.isSafeInteger(length) || length < 1 || ![1, 2].includes(channels)) throw failure('invalid_audio');
   if (length / rate > 61) throw failure('audio_too_long');
@@ -23,13 +23,19 @@ export function resampleToMono16k(buffer) {
   try { inputs = Array.from({ length: channels }, (_, channel) => buffer.getChannelData(channel)); }
   catch { throw failure('invalid_audio'); }
   if (inputs.some(input => !input || input.length !== length)) throw failure('invalid_audio');
-  const output = new Float32Array(count), ratio = rate / SAMPLE_RATE;
+  const ratio = rate / SAMPLE_RATE;
   // Usually decodeAudioData already returns native-filtered 16 kHz audio. Older
   // WebViews may reject that AudioContext rate; low-pass their higher-rate output
   // before decimation so microphone noise above 8 kHz cannot alias into speech.
-  const radius = ratio > 1 ? Math.ceil(12 * ratio) : 0;
-  const cutoff = 0.45 / ratio, kernels = new Map();
-  function kernel(phase) {
+  return {
+    inputs, output: new Float32Array(count), count, ratio, length, channels,
+    radius: ratio > 1 ? Math.ceil(12 * ratio) : 0, cutoff: 0.45 / ratio, kernels: new Map(),
+  };
+}
+
+function fillResample(state, from, to) {
+  const { inputs, output, ratio, length, channels, radius, cutoff, kernels } = state;
+  const kernel = phase => {
     const key = Math.round(phase * 1024);
     if (!kernels.has(key)) {
       const fraction = key / 1024, weights = new Float64Array(radius * 2 + 1);
@@ -42,8 +48,8 @@ export function resampleToMono16k(buffer) {
       kernels.set(key, weights);
     }
     return kernels.get(key);
-  }
-  for (let i = 0; i < count; i++) {
+  };
+  for (let i = from; i < to; i++) {
     const offset = i * ratio, left = Math.floor(offset), right = Math.min(left + 1, length - 1), mix = offset - left;
     let sample = 0;
     if (radius) {
@@ -62,7 +68,28 @@ export function resampleToMono16k(buffer) {
     if (!Number.isFinite(sample)) throw failure('invalid_audio');
     output[i] = Math.max(-1, Math.min(1, sample));
   }
-  return output;
+}
+
+export function resampleToMono16k(buffer) {
+  const state = prepareResample(buffer);
+  fillResample(state, 0, state.count);
+  return state.output;
+}
+
+// The same filter, but the main thread yields between slices. A minute of
+// high-rate audio otherwise blocks the R1 WebView long enough for the host to
+// close the creation. Returning null means the caller stopped the work.
+export async function resampleToMono16kCooperative(buffer, { samplesPerTurn = 2048, pause } = {}) {
+  const state = prepareResample(buffer);
+  const step = Math.max(1, samplesPerTurn | 0);
+  for (let from = 0; from < state.count; from += step) {
+    fillResample(state, from, Math.min(state.count, from + step));
+    if (from + step < state.count) {
+      const keepGoing = pause ? await pause() : await new Promise(resolve => setTimeout(resolve, 0));
+      if (keepGoing === false) return null;
+    }
+  }
+  return state.output;
 }
 
 export class LocalSpeechProbe {
@@ -239,7 +266,8 @@ export class LocalSpeechProbe {
           recorder.onerror = () => this.finish(session, null, 'capture_failed');
           recorder.onstop = () => this.recordingStopped(session);
           session.phase = 'recording';
-          recorder.start(250);
+          if (/Android/i.test(this.host.navigator?.userAgent || '')) recorder.start();
+          else recorder.start(250);
           if (!this.current(session)) return;
           session.durationTimer = this.timer(session, () => this.release(), 60000);
           this.emit({ state: 'recording' });
@@ -331,7 +359,18 @@ export class LocalSpeechProbe {
         pending?.then?.(resolve, reject);
       });
       if (!this.current(session)) return;
-      const audio = resampleToMono16k(decoded);
+      // Tests drive a fake host. A real page yields between slices so a long
+      // high-rate recording cannot block the R1 WebView until the host kills it.
+      const yieldToHost = this.host.yieldAudio === true || this.host.window === this.host;
+      const audio = yieldToHost
+        ? await resampleToMono16kCooperative(decoded, {
+          pause: async () => {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            return this.current(session);
+          },
+        })
+        : resampleToMono16k(decoded);
+      if (!audio || !this.current(session)) return;
       this.closeContext(session);
       if (!this.worker || !this.modelReady) throw failure('local_not_ready');
       try {
