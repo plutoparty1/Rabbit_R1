@@ -78,6 +78,7 @@ test('briefing/check get default text; ping never calls upstream', async () => {
     assert.equal(calls[1].callbackUrl, 'https://r1.example/api/reply');
     assert.equal(ping.forwarded, false);
     assert.equal(ping.requestId, undefined);
+    assert.equal(ping.replyToken, undefined);
   } finally { restore(); }
 });
 
@@ -198,11 +199,15 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
   try {
     const res = await built.default.fetch(post({ action: 'briefing' }), { GROK_WEBHOOK_SECRET: 'unit-test-secret' });
     const triggered = await res.json();
+    const builtPayload = JSON.parse(seen.init.body);
     assert.equal(triggered.ok, true);
     assert.equal(triggered.status, 202);
     assert.equal(triggered.action, 'briefing');
-    assert.equal(JSON.parse(seen.init.body).requestId, triggered.requestId);
-    assert.equal(JSON.parse(seen.init.body).callbackUrl, 'https://example.test/api/reply');
+    assert.equal(builtPayload.requestId, triggered.requestId);
+    assert.equal(builtPayload.callbackUrl, 'https://example.test/api/reply');
+    assert.match(builtPayload.replyToken, /^[0-9a-f]{64}$/);
+    assert.equal('replyToken' in triggered, false);
+    assert.equal(JSON.stringify(triggered).includes(builtPayload.replyToken), false);
     assert.equal(seen.url, DEFAULT_GROK_WEBHOOK_URL);
     assert.equal(seen.init.headers.Authorization, 'Bearer unit-test-secret');
     const health = await (await built.default.fetch(
@@ -400,6 +405,214 @@ test('reply API authenticates, stores and returns pending then ready', async () 
   } finally {
     if (previousCaches === undefined) delete globalThis.caches;
     else globalThis.caches = previousCaches;
+    replyStore.forgetMemory();
+  }
+});
+
+test('pending tokens stay out of latest and expire with the reply store', async () => {
+  let clock = 1_700_000_000_000;
+  const saved = new Map();
+  const store = createReplyStore({
+    ttlMs: 1000,
+    now: () => clock,
+    getCache: async () => ({
+      async put(request, response) { saved.set(request.url, await response.text()); },
+      async match(request) {
+        const body = saved.get(request.url);
+        return body === undefined ? undefined : new Response(body);
+      },
+      async delete(request) { saved.delete(request.url); },
+    }),
+  });
+  await store.put({ id: 'same-id-0001', speaker: 'team', speakerName: '팀강록', text: '이전', createdAt: '2026-12-02T00:00:00.000Z' });
+  assert.equal((await store.getLatest()).text, '이전');
+  await store.put({ id: 'same-id-0001', status: 'pending', replyToken: 'ab'.repeat(32), createdAt: '2026-12-02T00:00:01.000Z' });
+  assert.equal(await store.getLatest(), null);
+  store.forgetMemory();
+  assert.equal(await store.getLatest(), null);
+  const revived = await store.get('same-id-0001');
+  assert.equal(revived.status, 'pending');
+  assert.equal(revived.replyToken, 'ab'.repeat(32));
+  assert.equal(revived.text, undefined);
+  clock += 1001;
+  assert.equal(await store.get('same-id-0001'), null);
+});
+
+test('pending memory does not hide a reply another isolate stored in cache', async () => {
+  const saved = new Map();
+  const store = createReplyStore({
+    getCache: async () => ({
+      async put(request, response) { saved.set(request.url, await response.text()); },
+      async match(request) {
+        const body = saved.get(request.url);
+        return body === undefined ? undefined : new Response(body);
+      },
+      async delete(request) { saved.delete(request.url); },
+    }),
+  });
+  const token = 'ab'.repeat(32);
+  await store.put({
+    id: 'cross-isolate-01',
+    status: 'pending',
+    replyToken: token,
+    createdAt: '2026-12-02T00:00:00.000Z',
+  });
+  const url = [...saved.keys()].find(key => key.endsWith('/cross-isolate-01'));
+  saved.set(url, JSON.stringify({
+    id: 'cross-isolate-01',
+    speaker: 'team',
+    speakerName: '팀강록',
+    text: '다른 이소레이트',
+    createdAt: '2026-12-02T00:00:02.000Z',
+    expiresAt: Date.now() + 60_000,
+  }));
+  const seen = await store.get('cross-isolate-01');
+  assert.equal(seen.text, '다른 이소레이트');
+  assert.equal(seen.replyToken, undefined);
+  assert.notEqual(seen.status, 'pending');
+  assert.equal((await store.get('cross-isolate-01')).text, '다른 이소레이트');
+});
+
+function flipToken(token) {
+  return token.slice(0, -1) + (token.endsWith('0') ? '1' : '0');
+}
+
+test('one-time replyToken is forwarded, accepted once, and never returned', async () => {
+  replyStore.forgetMemory();
+  const seen = [];
+  const restore = mockFetch(async (url, init) => {
+    seen.push(JSON.parse(init.body));
+    return new Response('{}', { status: 202 });
+  });
+  const replyUrl = id => `https://example.test/api/reply${id ? `?id=${id}` : ''}`;
+  const postReply = (body, headers = {}) => worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  }), base);
+  try {
+    const triggered = await worker.fetch(post({ action: 'voice', text: '토큰', requestId: 'reply-token-01' }), base);
+    const client = await triggered.json();
+    assert.equal(client.ok, true);
+    assert.equal(client.requestId, 'reply-token-01');
+    assert.equal('replyToken' in client, false);
+    const token = seen[0].replyToken;
+    assert.match(token, /^[0-9a-f]{64}$/);
+    assert.equal(seen[0].requestId, 'reply-token-01');
+    assert.equal(seen[0].callbackUrl, 'https://example.test/api/reply');
+    assert.equal(JSON.stringify(client).includes(token), false);
+
+    const stored = await replyStore.get('reply-token-01');
+    assert.equal(stored.status, 'pending');
+    assert.equal(stored.replyToken, token);
+    assert.ok(!Number.isNaN(Date.parse(stored.createdAt)));
+
+    const pendingText = await (await worker.fetch(new Request(replyUrl('reply-token-01')), base)).text();
+    assert.deepEqual(JSON.parse(pendingText), { ok: true, status: 'pending' });
+    assert.equal(pendingText.includes(token), false);
+    assert.equal(pendingText.includes('replyToken'), false);
+    const latestPending = await (await worker.fetch(new Request('https://example.test/api/reply?latest=1'), base)).text();
+    assert.equal(JSON.parse(latestPending).status, 'pending');
+    assert.equal(latestPending.includes(token), false);
+    assert.equal(latestPending.includes('replyToken'), false);
+
+    const second = await (await worker.fetch(post({ action: 'voice', text: '다른', requestId: 'reply-token-02' }), base)).json();
+    assert.equal('replyToken' in second, false);
+    const token2 = seen[1].replyToken;
+    assert.match(token2, /^[0-9a-f]{64}$/);
+    assert.notEqual(token2, token);
+    assert.equal(JSON.stringify(second).includes(token2), false);
+
+    const wrongToken = flipToken(token);
+    const wrong = await postReply(
+      { id: 'reply-token-01', text: '틀림', replyToken: wrongToken },
+      { Authorization: `Bearer ${flipToken(token2)}` },
+    );
+    const wrongText = await wrong.text();
+    assert.equal(wrong.status, 401);
+    assert.ok(wrongText.includes('unauthorized'));
+    assert.equal(wrongText.includes(token), false);
+    assert.equal((await replyStore.get('reply-token-01')).replyToken, token);
+    assert.equal(JSON.parse(await (await worker.fetch(new Request(replyUrl('reply-token-01')), base)).text()).status, 'pending');
+
+    const mismatched = await postReply({ id: 'reply-token-02', text: '다른 아이디', replyToken: token });
+    assert.equal(mismatched.status, 401);
+    assert.equal((await replyStore.get('reply-token-02')).replyToken, token2);
+
+    const posted = await postReply({
+      id: 'reply-token-01',
+      speaker: 'dev',
+      speakerName: '개발자 강록',
+      text: '토큰으로 도착',
+      replyToken: token,
+    });
+    assert.deepEqual(await posted.json(), { ok: true, id: 'reply-token-01' });
+    const after = await replyStore.get('reply-token-01');
+    assert.equal(after.replyToken, undefined);
+    assert.notEqual(after.status, 'pending');
+
+    const readyText = await (await worker.fetch(new Request(replyUrl('reply-token-01')), base)).text();
+    const ready = JSON.parse(readyText);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.reply.text, '토큰으로 도착');
+    assert.equal(ready.reply.replyToken, undefined);
+    assert.equal(readyText.includes(token), false);
+    assert.equal(readyText.includes('replyToken'), false);
+
+    const reused = await postReply(
+      { id: 'reply-token-01', text: '재사용', replyToken: token },
+      { Authorization: `Bearer ${token}` },
+    );
+    assert.equal(reused.status, 401);
+    const stillText = await (await worker.fetch(new Request(replyUrl('reply-token-01')), base)).text();
+    assert.equal(JSON.parse(stillText).reply.text, '토큰으로 도착');
+    assert.equal(stillText.includes(token), false);
+    assert.equal(stillText.includes('replyToken'), false);
+
+    const empty = await postReply({ id: 'reply-token-02', text: '   ', replyToken: token2 });
+    assert.equal(empty.status, 400);
+    assert.equal((await replyStore.get('reply-token-02')).status, 'pending');
+
+    const bearerPosted = await postReply(
+      { id: 'reply-token-02', text: '베어러로 도착' },
+      { Authorization: `Bearer ${token2}` },
+    );
+    assert.equal(bearerPosted.status, 200);
+    const bearerReady = await (await worker.fetch(new Request(replyUrl('reply-token-02')), base)).text();
+    assert.equal(JSON.parse(bearerReady).reply.text, '베어러로 도착');
+    assert.equal(bearerReady.includes(token2), false);
+    assert.equal(bearerReady.includes('replyToken'), false);
+    const bearerReuse = await postReply(
+      { id: 'reply-token-02', text: '다시' },
+      { Authorization: `Bearer ${token2}` },
+    );
+    assert.equal(bearerReuse.status, 401);
+
+    const third = await (await worker.fetch(post({ action: 'check', requestId: 'reply-token-03' }), base)).json();
+    assert.equal(third.requestId, 'reply-token-03');
+    assert.equal('replyToken' in third, false);
+    const token3 = seen[2].replyToken;
+    assert.equal(JSON.stringify(third).includes(token3), false);
+    const secretPosted = await postReply(
+      { id: 'reply-token-03', text: '시크릿으로 도착' },
+      { Authorization: `Bearer ${base.GROK_WEBHOOK_SECRET}` },
+    );
+    assert.equal(secretPosted.status, 200);
+    const secretReuse = await postReply({ id: 'reply-token-03', text: '토큰은 끝', replyToken: token3 });
+    assert.equal(secretReuse.status, 401);
+    const secretReady = await (await worker.fetch(new Request(replyUrl('reply-token-03')), base)).text();
+    assert.equal(JSON.parse(secretReady).reply.text, '시크릿으로 도착');
+    assert.equal(secretReady.includes(token3), false);
+    assert.equal(secretReady.includes('replyToken'), false);
+
+    const latest = await (await worker.fetch(new Request('https://example.test/api/reply?latest=1'), base)).text();
+    assert.equal(JSON.parse(latest).reply.id, 'reply-token-03');
+    assert.equal(latest.includes(token), false);
+    assert.equal(latest.includes(token2), false);
+    assert.equal(latest.includes(token3), false);
+    assert.equal(latest.includes('replyToken'), false);
+  } finally {
+    restore();
     replyStore.forgetMemory();
   }
 });

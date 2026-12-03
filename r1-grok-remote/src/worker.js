@@ -7,6 +7,13 @@
 // The bot calls back POST /api/reply. Replies are kept for about 10 minutes in
 // caches.default (synthetic cache URLs) with an in-memory Map for the same
 // isolate and for local Node/tests where caches.default does not exist.
+//
+// Each forwarded /api/trigger mints a one-time replyToken, stores it on the
+// pending record for that requestId, and sends it only in the webhook payload.
+// POST /api/reply still accepts the static webhook secret, and also accepts
+// that token once (Authorization: Bearer or JSON replyToken). Storing the
+// reply overwrites the pending record so the token cannot be reused and is
+// never returned by GET /api/reply.
 // ChatGPT Sites injects an empty env.ASSETS binding and no KV, so embedded
 // files from assets.mjs are served before that binding is consulted.
 //
@@ -161,6 +168,12 @@ function createRequestId() {
   return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function createReplyToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 function callbackUrlFor(request) {
   return new URL('/api/reply', request.url).toString();
 }
@@ -194,12 +207,38 @@ async function verifyWebhookSignature(raw, header, secret) {
   return safeEqualBytes(mac, given);
 }
 
+function presentedTokenMatches(expected, presented) {
+  if (typeof presented !== 'string' || presented.length === 0) return false;
+  return safeEqual(presented, expected);
+}
+
+// True when id names a live pending record and Bearer or JSON replyToken
+// matches that record's one-time token. Both presentations are compared when
+// both are present.
+async function replyTokenAuthorizes(raw, bearer) {
+  const body = parseJsonObject(raw);
+  if (body.error) return false;
+  const id = normalizeRequestId(body.value.id);
+  if (!id) return false;
+  const record = await replyStore.get(id);
+  if (!record || record.status !== 'pending') return false;
+  const expected = record.replyToken;
+  if (typeof expected !== 'string' || expected.length === 0) return false;
+  const bodyToken = typeof body.value.replyToken === 'string' ? body.value.replyToken : '';
+  const bearerMatch = presentedTokenMatches(expected, bearer);
+  const bodyMatch = presentedTokenMatches(expected, bodyToken);
+  return bearerMatch || bodyMatch;
+}
+
 async function authorizeReply(request, env, raw) {
-  if (!env.GROK_WEBHOOK_SECRET) return 'webhook_not_configured';
   const bearer = bearerToken(request);
-  if (bearer && safeEqual(bearer, env.GROK_WEBHOOK_SECRET)) return null;
-  const signature = request.headers.get('X-Webhook-Signature-256');
-  if (signature && await verifyWebhookSignature(raw, signature, env.GROK_WEBHOOK_SECRET)) return null;
+  if (env.GROK_WEBHOOK_SECRET) {
+    if (bearer && safeEqual(bearer, env.GROK_WEBHOOK_SECRET)) return null;
+    const signature = request.headers.get('X-Webhook-Signature-256');
+    if (signature && await verifyWebhookSignature(raw, signature, env.GROK_WEBHOOK_SECRET)) return null;
+  }
+  if (await replyTokenAuthorizes(raw, bearer)) return null;
+  if (!env.GROK_WEBHOOK_SECRET) return 'webhook_not_configured';
   return 'unauthorized';
 }
 
@@ -228,6 +267,7 @@ function normalizeMime(value, hasAudio) {
 }
 
 function publicReply(record) {
+  // Allow-list. replyToken, status, and expiresAt stay on the stored record.
   const reply = {
     id: record.id,
     speaker: record.speaker,
@@ -265,14 +305,28 @@ export function createReplyStore(options = {}) {
     return Boolean(record && record.expiresAt > now());
   }
 
-  function remember(record) {
+  function remember(record, trackLatest) {
     for (const [key, value] of memory) if (!live(value)) memory.delete(key);
     memory.set(record.id, record);
-    latestId = record.id;
+    if (trackLatest) latestId = record.id;
     while (memory.size > 50) {
       const oldest = memory.keys().next().value;
       if (oldest === record.id) break;
       memory.delete(oldest);
+    }
+  }
+
+  async function forgetLatestIf(id) {
+    if (latestId === id) latestId = null;
+    try {
+      const cache = await getCache();
+      if (!cache || typeof cache.match !== 'function') return;
+      const res = await cache.match(cacheRequest('latest'));
+      if (!res) return;
+      const current = await res.json();
+      if (current && current.id === id) await cache.delete?.(cacheRequest('latest'));
+    } catch {
+      /* Losing the latest pointer must not drop the pending token. */
     }
   }
 
@@ -294,8 +348,11 @@ export function createReplyStore(options = {}) {
   }
 
   async function put(reply) {
+    const pending = reply?.status === 'pending';
     const record = { ...reply, expiresAt: now() + ttlMs };
-    remember(record);
+    if (!pending) delete record.replyToken;
+    if (pending) await forgetLatestIf(record.id);
+    remember(record, !pending);
     try {
       const cache = await getCache();
       if (cache) {
@@ -305,7 +362,7 @@ export function createReplyStore(options = {}) {
         };
         const body = JSON.stringify(record);
         await cache.put(cacheRequest(record.id), new Response(body, { headers }));
-        await cache.put(cacheRequest('latest'), new Response(body, { headers }));
+        if (!pending) await cache.put(cacheRequest('latest'), new Response(body, { headers }));
       }
     } catch {
       /* The in-memory copy still serves this isolate. */
@@ -315,21 +372,34 @@ export function createReplyStore(options = {}) {
 
   async function get(id) {
     const cached = memory.get(id);
-    if (live(cached)) return cached;
-    if (cached) memory.delete(id);
+    // A ready reply can be served from this isolate. A pending token must be
+    // re-read from cache: another isolate may already have overwritten it with
+    // the reply, and this isolate's memory must not keep the token alive or
+    // hide that reply from GET /api/reply.
+    if (live(cached) && cached.status !== 'pending') return cached;
+    if (cached && !live(cached)) memory.delete(id);
     const record = await readCache(id);
-    if (record) memory.set(record.id, record);
-    return record;
+    if (record) {
+      memory.set(record.id, record);
+      return record;
+    }
+    return live(cached) ? cached : null;
   }
 
   async function getLatest() {
     if (latestId) {
       const record = await get(latestId);
-      if (record) return record;
-      latestId = null;
+      if (record && record.status !== 'pending') return record;
+      if (!record) latestId = null;
     }
     const record = await readCache('latest');
-    if (!record) return null;
+    if (!record || record.status === 'pending') return null;
+    const inMemory = memory.get(record.id);
+    if (live(inMemory)) {
+      if (inMemory.status === 'pending') return null;
+      latestId = inMemory.id;
+      return inMemory;
+    }
     latestId = record.id;
     memory.set(record.id, record);
     return record;
@@ -369,13 +439,23 @@ async function handleTrigger(request, env) {
   if (action === 'ping') return json(request, { ok: true, status: 200, action, forwarded: false });
 
   const requestId = normalizeRequestId(body.value.requestId) || createRequestId();
+  const replyToken = createReplyToken();
+  const sentAt = new Date().toISOString();
+  // Store before the webhook call so a fast callback can still match the token.
+  await replyStore.put({
+    id: requestId,
+    status: 'pending',
+    replyToken,
+    createdAt: sentAt,
+  });
   const payload = {
     action,
     text,
     source: 'rabbit-r1',
-    sentAt: new Date().toISOString(),
+    sentAt,
     requestId,
     callbackUrl: callbackUrlFor(request),
+    replyToken,
   };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -390,6 +470,7 @@ async function handleTrigger(request, env) {
       signal: controller.signal,
     });
     try { await upstream.arrayBuffer(); } catch { /* the body is not needed */ }
+    // replyToken stays in the webhook payload and the pending record only.
     if (upstream.ok) return json(request, { ok: true, status: upstream.status, action, requestId });
     const error = upstream.status === 401 || upstream.status === 403 ? 'upstream_rejected' : `upstream_${upstream.status}`;
     return json(request, { ok: false, error, status: upstream.status }, 502);
@@ -447,7 +528,7 @@ async function handleReplyGet(request, env) {
   const id = normalizeRequestId(url.searchParams.get('id') || '');
   if (!latest && !id) return json(request, { ok: false, error: 'missing_id' }, 400);
   const record = id ? await replyStore.get(id) : await replyStore.getLatest();
-  if (!record) return json(request, { ok: true, status: 'pending' });
+  if (!record || record.status === 'pending') return json(request, { ok: true, status: 'pending' });
   return json(request, { ok: true, status: 'ready', reply: publicReply(record) });
 }
 
