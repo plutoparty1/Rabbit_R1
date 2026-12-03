@@ -40,6 +40,14 @@ test('voice screen drops briefing and listing buttons', async () => {
   assert.match(app, /avatarSvg\(key\)/);
   assert.match(app, /speakerBadge/);
   assert.match(app, /speechSynthesis/);
+  assert.match(app, /speakOnDevice\(text\)/);
+  assert.match(app, /deviceSpeakPayload/);
+  assert.match(app, /normalizeHeard\(data\.transcript\)/);
+  const speakBody = app.slice(app.indexOf('async function speakReply'));
+  const deviceAt = speakBody.indexOf('speakOnDevice(text)');
+  const synthAt = speakBody.indexOf('speakSynthesis(text, token)');
+  assert.ok(deviceAt > 0 && synthAt > deviceAt);
+  assert.equal(app.includes("speechSynthesis.speak === 'function' && typeof window.SpeechSynthesisUtterance"), false);
   assert.match(app, /ko-KR/);
   assert.ok(html.includes(GROK_MARK_PATH));
   assert.equal(html.split(GROK_MARK_PATH).length - 1, 2);
@@ -53,7 +61,11 @@ test('voice screen drops briefing and listing buttons', async () => {
   assert.equal(speakers.includes('<ellipse'), false);
   assert.equal(speakers.includes('팀강록'), false);
   assert.match(app, /PluginMessageHandler/);
-  assert.match(app, /wantsR1Response: true/);
+  const speak = await read('speak.mjs');
+  assert.match(speak, /wantsR1Response: true/);
+  assert.match(speak, /useLLM: true/);
+  assert.match(speak, /wantsJournalEntry: false/);
+  assert.match(speak, /그대로 읽어/);
   assert.match(app, /unlockAudio/);
   assert.equal(app.includes("action: 'briefing'"), false);
   assert.equal(app.includes("action: 'check'"), false);

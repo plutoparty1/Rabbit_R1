@@ -5,12 +5,12 @@
 //  - window.creationStorage is injected late: retry 5 x 100ms, IndexedDB backup
 //
 // Speaking: play audioBase64 through <audio>, then WebAudio if that play() fails.
-// Without audio, speak the reply with speechSynthesis (ko-KR). PluginMessageHandler
-// in this repo (and the creations SDK) only exposes postMessage. A direct speak()
-// method is used when the device provides one. The SDK envelope
-// { useLLM, wantsR1Response: true } speaks an LLM paraphrase through the r1
-// speaker, so it is only a last resort when speechSynthesis is missing.
+// On the r1, window.speechSynthesis exists but does not speak Korean from a
+// poll callback, so text is sent to the device speaker first
+// (PluginMessageHandler + wantsR1Response). speechSynthesis is the desktop
+// fallback when that bridge is absent.
 import { SPEAKERS, resolveSpeaker, avatarSvg } from './speakers.mjs';
+import { deviceSpeakPayload, normalizeHeard } from './speak.mjs';
 
 const $ = id => document.getElementById(id);
 const statusEl = $('status');
@@ -263,37 +263,29 @@ async function playWebAudio(bytes, token) {
   return token === speakGen;
 }
 
-// Direct speak() is not in the public creations SDK. postMessage + wantsR1Response
-// is the documented r1 speaker path, but it speaks the device LLM, not this reply.
-function tryNativeSpeak(text) {
+function speakOnDevice(text) {
   const handler = window.PluginMessageHandler;
-  if (!handler) return false;
+  const payload = deviceSpeakPayload(text);
+  if (!handler || !payload) return false;
   try {
     if (typeof handler.speak === 'function') {
-      handler.speak(text);
+      handler.speak(String(text || '').trim());
       return true;
     }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
-function trySdkSpeak(text) {
-  const handler = window.PluginMessageHandler;
-  if (!handler || typeof handler.postMessage !== 'function') return false;
-  if (window.speechSynthesis && typeof window.speechSynthesis.speak === 'function' && typeof window.SpeechSynthesisUtterance === 'function') return false;
+  } catch { /* the documented envelope below still reaches the speaker */ }
+  if (typeof handler.postMessage !== 'function') return false;
   try {
-    handler.postMessage(JSON.stringify({
-      message: text,
-      useLLM: true,
-      wantsR1Response: true,
-      wantsJournalEntry: false,
-    }));
+    handler.postMessage(JSON.stringify(payload));
     return true;
   } catch {
     return false;
   }
+}
+
+function koreanVoice(synth) {
+  let voices = [];
+  try { voices = synth.getVoices?.() || []; } catch { voices = []; }
+  return voices.find(voice => /^ko([-_]|$)/i.test(voice.lang || '')) || null;
 }
 
 function speakSynthesis(text, token) {
@@ -303,16 +295,33 @@ function speakSynthesis(text, token) {
       resolve(false);
       return;
     }
+    let settled = false;
+    let started = false;
+    let cap = 0;
+    let startWatch = 0;
+    const done = ok => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(cap);
+      clearTimeout(startWatch);
+      resolve(Boolean(ok) && token === speakGen);
+    };
     try {
       synth.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = 'ko-KR';
-      utter.onend = () => resolve(token === speakGen);
-      utter.onerror = () => resolve(false);
+      const voice = koreanVoice(synth);
+      if (voice) utter.voice = voice;
+      utter.onstart = () => { started = true; clearTimeout(startWatch); };
+      utter.onend = () => done(true);
+      utter.onerror = () => done(false);
       synth.speak(utter);
       if (typeof synth.resume === 'function') synth.resume();
+      // The WebView exposes speechSynthesis even when it never starts audio.
+      startWatch = setTimeout(() => { if (!started) done(false); }, 900);
+      cap = setTimeout(() => done(false), estimateSpeechMs(text) + 1500);
     } catch {
-      resolve(false);
+      done(false);
     }
   });
 }
@@ -346,19 +355,16 @@ async function speakReply(reply) {
       }
     }
     if (!text || token !== speakGen) return;
-    let native = false;
-    try { native = tryNativeSpeak(text); } catch { native = false; }
-    if (native) {
+    let onDevice = false;
+    try { onDevice = speakOnDevice(text); } catch { onDevice = false; }
+    if (onDevice) {
       await sleep(estimateSpeechMs(text));
       return;
     }
     const spoken = await speakSynthesis(text, token);
     if (token !== speakGen) return;
     if (spoken) return;
-    let sdk = false;
-    try { sdk = trySdkSpeak(text); } catch { sdk = false; }
-    if (sdk) await sleep(estimateSpeechMs(text));
-    else setStatus('소리로 재생하지 못했어요 · 다시 듣기', 'warn', 8000);
+    setStatus('소리로 재생하지 못했어요 · 다시 듣기', 'warn', 8000);
   } finally {
     if (token === speakGen) setSpeaking(false);
   }
@@ -614,7 +620,7 @@ function stopVoice() {
 
 function onSttEnded(data) {
   if (voiceState === 'idle') return;
-  const transcript = String(data.transcript || '').trim();
+  const transcript = normalizeHeard(data.transcript);
   resetVoice();
   if (!transcript) { setStatus('인식된 말이 없어요 · 글로 입력해 주세요', 'warn', 6000); openText(); return; }
   sendVoice(transcript);
