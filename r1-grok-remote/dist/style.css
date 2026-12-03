@@ -7,7 +7,7 @@ html, body {
 #app { position: relative; display: flex; flex-direction: column; width: 240px; height: 282px; overflow: hidden; }
 
 header { flex: 0 0 28px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 8px; border-bottom: 1px solid #25252a; }
-.brand { flex: 1; font-size: 13px; font-weight: 800; letter-spacing: .4px; color: #FE5000; }
+.brand { flex: 1; min-width: 0; font-size: 13px; font-weight: 800; letter-spacing: 0; color: #FE5000; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #55555c; }
 .dot.ok { background: #3ddc84; }
 .dot.warn { background: #ffb020; }

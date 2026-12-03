@@ -1,7 +1,7 @@
 {
   "title": "Grok Bot",
   "url": "https://r1-grok-remote.YOUR-SUBDOMAIN.workers.dev/?v=20261202",
-  "description": "팀강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다",
+  "description": "팀장 강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다",
   "iconUrl": "",
   "themeColor": "#FE5000"
 }
