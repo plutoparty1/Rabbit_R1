@@ -9,7 +9,7 @@ rabbit r1의 **Creation**으로 팀장 강록 그록 봇과 양방향 음성으�
 | 다시 듣기 / 정지 | 답변 화면의 버튼. 탭은 오디오 자동재생 제한을 푸는 제스처로도 쓰입니다 |
 
 - 말하면 Worker가 `requestId`, `callbackUrl`, 서명된 `replyToken`을 그록 웹훅에 함께 보냅니다. `replyToken`은 R1 응답에 넣지 않습니다. 화면은 `팀장 강록이 답변 중...`을 보여 주며 `GET /api/reply?id=`를 약 1.2초마다 확인합니다.
-- 답변이 오면 Grok 마크, 말한 강록의 이름 배지와 본문이 뜨고, 소리로 읽습니다. `audioBase64`가 있으면 그 오디오를 재생하고, 없으면 한국어 `speechSynthesis`를 씁니다.
+- 답변이 오면 Grok 마크, 말한 강록의 이름 배지와 본문이 뜨고, 소리로 읽습니다. `audioBase64`가 있으면 그 오디오를 재생합니다. 없으면 R1 스피커(`PluginMessageHandler`, `useLLM` + `wantsR1Response`)가 문장을 그대로 읽습니다. 그 브리지가 없는 데스크톱 미리보기만 한국어 `speechSynthesis`를 씁니다. WebView의 `speechSynthesis`는 있어도 한국어가 나오지 않아 기기에서는 쓰지 않습니다.
 - 헤더의 **핑** 버튼은 Worker·PIN·시크릿 설정만 확인하며 그록 봇을 호출하지 않습니다. **⚙** 버튼은 PIN 입력용입니다.
 - 음성 인식은 R1 기본 음성 브리지(`CreationVoiceHandler`)를 쓰고, 없으면(데스크톱 미리보기 등) 글자 입력창으로 자동 전환됩니다.
 
@@ -63,7 +63,7 @@ npx wrangler secret put REMOTE_PIN            # (선택) 리모컨 PIN. 설정�
 npx wrangler deploy
 ```
 
-출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.3.0","replyStore":"durable"}`가 보이면 정상입니다. Sites 배포는 같은 버전에서 `"replyStore":"r2"`가 보여야 합니다.
+출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.4.0","replyStore":"durable"}`가 보이면 정상입니다. Sites 배포는 같은 버전에서 `"replyStore":"r2"`가 보여야 합니다.
 
 `wrangler.jsonc`의 `REPLIES` 바인딩은 배포할 때 `ReplyBucket` Durable Object를 만듭니다. 추가 시크릿은 없습니다. 이 객체가 답변을 데이터센터와 이소레이트 사이에서 공유하므로, R1 폴링과 그록 봇 콜백이 다른 곳에서 실행돼도 화면이 갱신됩니다.
 

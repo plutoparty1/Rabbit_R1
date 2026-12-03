@@ -48,7 +48,7 @@ const CACHE_ORIGIN = 'https://r1-grok-remote.cache';
 
 // Same public address as wrangler.jsonc vars.GROK_WEBHOOK_URL. Not a secret.
 export const DEFAULT_GROK_WEBHOOK_URL = 'https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2';
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 export const R2_BINDING = 'REPLY_BLOBS';
 
 function corsHeaders(request) {

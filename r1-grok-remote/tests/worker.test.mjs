@@ -178,7 +178,7 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
   assert.equal(head.headers.get('content-type'), 'text/javascript; charset=utf-8');
   assert.equal(head.headers.get('cache-control'), 'no-cache');
 
-  for (const name of ['app.mjs', 'speakers.mjs', 'style.css', 'index.html']) {
+  for (const name of ['app.mjs', 'speakers.mjs', 'speak.mjs', 'style.css', 'index.html']) {
     const res = await built.default.fetch(new Request('https://example.test/' + name));
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-cache');
