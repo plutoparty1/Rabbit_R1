@@ -5,11 +5,13 @@
 // in hosting secrets (never in the repo, QR or device).
 //
 // The bot calls back POST /api/reply. Replies live for about 10 minutes.
-// Prefer the REPLIES Durable Object when it is bound: that object is global,
-// so the r1 poll and the bot callback can land on different isolates or colos.
-// caches.default (synthetic cache URLs) plus an in-memory Map cover hosts
-// with no Durable Object binding, including local Node tests. The cache does
-// not replicate outside its colo, and the Map does not leave its isolate.
+// ChatGPT Sites does not bind Durable Objects or KV. caches.default stays in
+// the colo that wrote it, and the Map stays in its isolate, so a US callback
+// can return 200 while a Korean GET still sees pending. Sites does bind R2
+// (env.REPLY_BLOBS). R2 reads see a completed write immediately worldwide, so
+// that bucket is the shared store on Sites. A wrangler deploy uses the REPLIES
+// Durable Object when R2 is absent. Memory and the colo cache remain the
+// last resort for local tests.
 //
 // Each forwarded /api/trigger mints a replyToken and sends it only in the
 // webhook payload. The token is v1.<expiry hex>.<hmac>, HMAC-SHA256 over
@@ -20,8 +22,9 @@
 // or X-Webhook-Signature-256. A visible pending record must match its stored
 // token; a visible ready reply means the token was already used. The token is
 // never returned by GET /api/reply.
-// ChatGPT Sites injects an empty env.ASSETS binding and no KV, so embedded
-// files from assets.mjs are served before that binding is consulted.
+// ChatGPT Sites injects an empty env.ASSETS binding, so embedded files from
+// assets.mjs are served before that binding is consulted. The logical R2
+// binding name is REPLY_BLOBS (.openai/hosting.json "r2").
 //
 // Cloudflare Wrangler injects a real env.ASSETS binding plus wrangler.jsonc vars.
 // When GROK_WEBHOOK_URL is unset, the public webhook address below is used so
@@ -45,7 +48,8 @@ const CACHE_ORIGIN = 'https://r1-grok-remote.cache';
 
 // Same public address as wrangler.jsonc vars.GROK_WEBHOOK_URL. Not a secret.
 export const DEFAULT_GROK_WEBHOOK_URL = 'https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2';
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';
+export const R2_BINDING = 'REPLY_BLOBS';
 
 function corsHeaders(request) {
   const origin = request.headers.get('Origin');
@@ -569,6 +573,83 @@ function hasReplyBucket(env) {
   return Boolean(env && env.REPLIES && typeof env.REPLIES.idFromName === 'function' && typeof env.REPLIES.get === 'function');
 }
 
+const r2Stores = new WeakMap();
+
+function hasR2(env) {
+  const bucket = env && env[R2_BINDING];
+  return Boolean(bucket && typeof bucket.put === 'function' && typeof bucket.get === 'function');
+}
+
+export function replyStoreKind(env) {
+  if (hasR2(env)) return 'r2';
+  if (hasReplyBucket(env)) return 'durable';
+  return 'memory';
+}
+
+export function createR2ReplyStore(bucket, options = {}) {
+  const now = options.now ?? (() => Date.now());
+  const ttlMs = options.ttlMs ?? REPLY_TTL_MS;
+  const keyFor = id => `reply/${id}`;
+
+  async function readRecord(id) {
+    const obj = await bucket.get(keyFor(id));
+    if (!obj) return null;
+    const record = typeof obj.json === 'function' ? await obj.json() : JSON.parse(await obj.text());
+    if (!record || typeof record.expiresAt !== 'number' || record.expiresAt <= now()) {
+      try { await bucket.delete?.(keyFor(id)); } catch { /* ignore */ }
+      return null;
+    }
+    return record;
+  }
+
+  return {
+    async put(reply) {
+      const record = normalizeStoredReply(reply, now(), ttlMs);
+      await bucket.put(keyFor(record.id), JSON.stringify(record), {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      });
+      if (record.status === 'pending') {
+        const latest = await bucket.get('reply-latest');
+        if (latest && (await latest.text()).trim() === record.id) await bucket.delete?.('reply-latest');
+      } else {
+        await bucket.put('reply-latest', record.id, {
+          httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+        });
+      }
+      return record;
+    },
+    get: readRecord,
+    async getLatest() {
+      const latest = await bucket.get('reply-latest');
+      if (!latest) return null;
+      const id = (await latest.text()).trim();
+      if (!normalizeRequestId(id)) return null;
+      const record = await readRecord(id);
+      if (!record || record.status === 'pending') return null;
+      return record;
+    },
+    forgetMemory() {},
+  };
+}
+
+export function createMemoryR2Bucket() {
+  const objects = new Map();
+  return {
+    async put(key, value) {
+      objects.set(key, typeof value === 'string' ? value : String(value));
+    },
+    async get(key) {
+      if (!objects.has(key)) return null;
+      const text = objects.get(key);
+      return {
+        async text() { return text; },
+        async json() { return JSON.parse(text); },
+      };
+    },
+    async delete(key) { objects.delete(key); },
+  };
+}
+
 export function createDurableReplyStore(namespace) {
   let stub;
   const bucket = () => {
@@ -605,6 +686,14 @@ export function createDurableReplyStore(namespace) {
 function selectStore(env) {
   if (env && env.REPLY_STORE && typeof env.REPLY_STORE.put === 'function' && typeof env.REPLY_STORE.get === 'function') {
     return env.REPLY_STORE;
+  }
+  if (hasR2(env)) {
+    let store = r2Stores.get(env[R2_BINDING]);
+    if (!store) {
+      store = createR2ReplyStore(env[R2_BINDING]);
+      r2Stores.set(env[R2_BINDING], store);
+    }
+    return store;
   }
   if (hasReplyBucket(env)) {
     let store = durableStores.get(env.REPLIES);
@@ -734,7 +823,7 @@ async function handleReplyPost(request, env) {
 
   const speaker = clipText(typeof body.value.speaker === 'string' ? body.value.speaker : '', 40) || 'team';
   let speakerName = clipText(typeof body.value.speakerName === 'string' ? body.value.speakerName : '', 40);
-  if (!speakerName) speakerName = speaker === 'team' ? '팀강록' : speaker;
+  if (!speakerName) speakerName = speaker === 'team' ? '팀장 강록' : speaker;
 
   const reply = {
     id,
@@ -778,6 +867,7 @@ export function createFetch(embeddedAssets = null) {
         webhookConfigured: Boolean(env.GROK_WEBHOOK_SECRET),
         pinRequired: Boolean(env.REMOTE_PIN),
         version: VERSION,
+        replyStore: replyStoreKind(env),
       });
     }
 

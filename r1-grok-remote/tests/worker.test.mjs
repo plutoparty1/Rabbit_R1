@@ -11,6 +11,7 @@ import worker, {
   ReplyBucket,
   createFetch,
   createMemoryNamespace,
+  createMemoryR2Bucket,
   createReplyStore,
   mintReplyToken,
   replyStore,
@@ -35,7 +36,7 @@ function mockFetch(handler) {
 test('health reports config without leaking secrets', async () => {
   const res = await worker.fetch(new Request('https://example.test/api/health'), { ...base, REMOTE_PIN: '1234' });
   const data = await res.json();
-  assert.deepEqual(data, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION });
+  assert.deepEqual(data, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION, replyStore: 'memory' });
   assert.equal(JSON.stringify(data).includes('unit-test-secret'), false);
 });
 
@@ -227,7 +228,10 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
       new Request('https://example.test/api/health'),
       { GROK_WEBHOOK_SECRET: 'unit-test-secret', REMOTE_PIN: '1234' },
     )).json();
-    assert.deepEqual(health, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION });
+    assert.deepEqual(health, { ok: true, webhookConfigured: true, pinRequired: true, version: VERSION, replyStore: 'memory' });
+    const hosting = JSON.parse(await readFile(new URL('../dist/.openai/hosting.json', import.meta.url), 'utf8'));
+    assert.equal(hosting.r2, 'REPLY_BLOBS');
+    assert.equal(hosting.d1, null);
   } finally { restore(); }
 });
 
@@ -864,4 +868,62 @@ test('ReplyBucket class stores a reply through its storage binding', async () =>
   assert.equal(got.replyToken, undefined);
   const latest = await (await bucket.fetch(new Request('https://reply-bucket.internal/latest'))).json();
   assert.equal(latest.text, '클래스');
+});
+
+test('R2 shows a reply written in one region to a wiped device isolate', async () => {
+  replyStore.forgetMemory();
+  const env = { ...base, REPLY_BLOBS: createMemoryR2Bucket() };
+  const seen = [];
+  const restore = mockFetch(async (url, init) => {
+    seen.push(JSON.parse(init.body));
+    return new Response('{}', { status: 202 });
+  });
+  const replyTo = (body, headers = {}) => worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  }), env);
+  try {
+    const health = await (await worker.fetch(new Request('https://example.test/api/health'), env)).json();
+    assert.equal(health.replyStore, 'r2');
+    assert.equal(health.version, VERSION);
+
+    const triggered = await worker.fetch(post({ action: 'voice', text: '지역', requestId: 'region-reply-01' }), env);
+    const client = await triggered.json();
+    const token = seen[0].replyToken;
+    assert.match(token, REPLY_TOKEN_RE);
+    assert.equal(JSON.stringify(client).includes(token), false);
+    assert.equal(await replyStore.get('region-reply-01'), null);
+
+    replyStore.forgetMemory();
+    const pendingText = await (await worker.fetch(new Request('https://example.test/api/reply?id=region-reply-01'), env)).text();
+    assert.deepEqual(JSON.parse(pendingText), { ok: true, status: 'pending' });
+    assert.equal(pendingText.includes(token), false);
+
+    const posted = await replyTo({ id: 'region-reply-01', text: '한국에서도 보여', replyToken: token });
+    assert.deepEqual(await posted.json(), { ok: true, id: 'region-reply-01' });
+    replyStore.forgetMemory();
+
+    const readyText = await (await worker.fetch(new Request('https://example.test/api/reply?id=region-reply-01'), env)).text();
+    const ready = JSON.parse(readyText);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.reply.text, '한국에서도 보여');
+    assert.equal(ready.reply.speaker, 'team');
+    assert.equal(ready.reply.speakerName, '팀장 강록');
+    assert.equal(readyText.includes(token), false);
+    assert.equal(readyText.includes('replyToken'), false);
+    const latest = await (await worker.fetch(new Request('https://example.test/api/reply?latest=1'), env)).json();
+    assert.equal(latest.reply.id, 'region-reply-01');
+
+    const reused = await replyTo(
+      { id: 'region-reply-01', text: '다시', replyToken: token },
+      { Authorization: `Bearer ${token}` },
+    );
+    assert.equal(reused.status, 401);
+    const still = await (await worker.fetch(new Request('https://example.test/api/reply?id=region-reply-01'), env)).json();
+    assert.equal(still.reply.text, '한국에서도 보여');
+  } finally {
+    restore();
+    replyStore.forgetMemory();
+  }
 });

@@ -28,7 +28,7 @@ url.searchParams.set('v', stamp);
 const payload = {
   title: 'Grok Bot',
   url: url.toString(),
-  description: '팀강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다',
+  description: '팀장 강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다',
   iconUrl: '',
   themeColor: '#FE5000',
 };

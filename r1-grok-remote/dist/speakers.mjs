@@ -18,7 +18,7 @@ export const SPEAKERS = {
   musician: { name: '뮤지션 강록', color: '#e2b657', badge: '음악', svg: AVATAR },
   jupjup: { name: '줍줍 강록', color: '#d6de4a', badge: '찾기', svg: AVATAR },
   shopping: { name: '쇼핑 강록', color: '#ff8a3d', badge: '쇼핑', svg: AVATAR },
-  team: { name: '팀강록', color: '#FE5000', badge: '팀', svg: AVATAR },
+  team: { name: '팀장 강록', color: '#FE5000', badge: '팀', svg: AVATAR },
 };
 
 export const SPEAKER_KEYS = Object.keys(SPEAKERS);

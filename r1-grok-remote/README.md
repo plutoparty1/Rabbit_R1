@@ -1,6 +1,6 @@
-# R1 Grok Remote — 팀강록 음성 호출
+# R1 Grok Remote — 팀장 강록 음성 호출
 
-rabbit r1의 **Creation**으로 팀강록 그록 봇과 양방향 음성으로 이야기합니다. 240×282 화면에 맞췄고, 순정 rabbitOS 그대로 사용합니다. 화면에는 **그록 호출**만 남깁니다.
+rabbit r1의 **Creation**으로 팀장 강록 그록 봇과 양방향 음성으로 이야기합니다. 240×282 화면에 맞췄고, 순정 rabbitOS 그대로 사용합니다. 화면에는 **그록 호출**만 남깁니다.
 
 | 동작 | 입력 |
 |---|---|
@@ -8,7 +8,7 @@ rabbit r1의 **Creation**으로 팀강록 그록 봇과 양방향 음성으로 �
 | 답변 본문 이동 | 휠 `scrollUp` / `scrollDown`, 또는 본문을 손가락으로 스크롤 |
 | 다시 듣기 / 정지 | 답변 화면의 버튼. 탭은 오디오 자동재생 제한을 푸는 제스처로도 쓰입니다 |
 
-- 말하면 Worker가 `requestId`, `callbackUrl`, 서명된 `replyToken`을 그록 웹훅에 함께 보냅니다. `replyToken`은 R1 응답에 넣지 않습니다. 화면은 `팀강록이 답변 중...`을 보여 주며 `GET /api/reply?id=`를 약 1.2초마다 확인합니다.
+- 말하면 Worker가 `requestId`, `callbackUrl`, 서명된 `replyToken`을 그록 웹훅에 함께 보냅니다. `replyToken`은 R1 응답에 넣지 않습니다. 화면은 `팀장 강록이 답변 중...`을 보여 주며 `GET /api/reply?id=`를 약 1.2초마다 확인합니다.
 - 답변이 오면 Grok 마크, 말한 강록의 이름 배지와 본문이 뜨고, 소리로 읽습니다. `audioBase64`가 있으면 그 오디오를 재생하고, 없으면 한국어 `speechSynthesis`를 씁니다.
 - 헤더의 **핑** 버튼은 Worker·PIN·시크릿 설정만 확인하며 그록 봇을 호출하지 않습니다. **⚙** 버튼은 PIN 입력용입니다.
 - 음성 인식은 R1 기본 음성 브리지(`CreationVoiceHandler`)를 쓰고, 없으면(데스크톱 미리보기 등) 글자 입력창으로 자동 전환됩니다.
@@ -35,7 +35,9 @@ ChatGPT Sites는 `dist/server/index.js`의 `fetch(request, env, ctx)`로 정적 
 node scripts/build.mjs   # 또는 npm run build
 ```
 
-`dist/`의 `index.html`, `style.css`, `app.mjs`, `speakers.mjs`와 그 밖의 정적 파일을 `dist/server/assets.mjs`에 넣습니다. `dist/server/index.js`는 그 임베드 파일을 **빈 `env.ASSETS`보다 먼저** 제공하고 `/api/health`, `/api/trigger`, `/api/reply`를 처리합니다. ChatGPT Sites는 KV·Durable Object 없이 빈 `env.ASSETS`를 넣습니다. `replyToken` 검증은 `GROK_WEBHOOK_SECRET` HMAC라서 이소레이트가 달라도 되고, 답변 본문 저장은 `caches.default`(합성 URL)와 메모리 `Map`을 함께 씁니다. `dist/server/`는 생성 파일이라 Git에 올리지 않습니다.
+`dist/`의 `index.html`, `style.css`, `app.mjs`, `speakers.mjs`와 그 밖의 정적 파일을 `dist/server/assets.mjs`에 넣습니다. `dist/server/index.js`는 그 임베드 파일을 **빈 `env.ASSETS`보다 먼저** 제공하고 `/api/health`, `/api/trigger`, `/api/reply`를 처리합니다. 빌드는 `.openai/hosting.json`을 `dist/.openai/hosting.json`에도 넣습니다. `dist/server/`와 `dist/.openai/`는 생성 파일이라 Git에 올리지 않습니다.
+
+ChatGPT Sites는 KV와 Durable Object를 주지 않습니다. `caches.default`는 그 요청이 도착한 데이터센터에만 남습니다. 미국 쪽 `POST /api/reply`가 200을 돌려줘도, 한국 R1의 `GET /api/reply`는 그 메모리와 캐시를 보지 못하고 대기 화면에 머뭅니다. Sites가 실제로 연결해 주는 전역 저장소는 D1과 R2입니다. 답변에는 음성이 들어갈 수 있고, R2는 쓰기가 끝나면 어디서 읽어도 바로 그 값을 보여 줍니다. `.openai/hosting.json`의 `"r2": "REPLY_BLOBS"`가 버킷 이름입니다. 다음 Sites 배포가 버킷을 만들고 Worker의 `env.REPLY_BLOBS`로 연결합니다. 추가 시크릿은 없습니다. `/api/health`의 `replyStore`가 `"r2"`이면 연결된 것입니다. D1은 SQL 한 문이 100KB를 넘지 못하고 다른 지역의 읽기가 쓰기를 잠시 놓칠 수 있어 이 경로에는 쓰지 않습니다.
 
 Site Settings에는 `GROK_WEBHOOK_SECRET`만 넣으면 됩니다. Webhook 주소가 비어 있으면 코드의 기본 공개 주소를 사용합니다. 리모컨 PIN을 쓰려면 `REMOTE_PIN`도 넣고, 다른 Webhook으로 바꿀 때만 `GROK_WEBHOOK_URL`을 넣으세요.
 
@@ -61,7 +63,7 @@ npx wrangler secret put REMOTE_PIN            # (선택) 리모컨 PIN. 설정�
 npx wrangler deploy
 ```
 
-출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.2.0"}`가 보이면 정상입니다.
+출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.3.0","replyStore":"durable"}`가 보이면 정상입니다. Sites 배포는 같은 버전에서 `"replyStore":"r2"`가 보여야 합니다.
 
 `wrangler.jsonc`의 `REPLIES` 바인딩은 배포할 때 `ReplyBucket` Durable Object를 만듭니다. 추가 시크릿은 없습니다. 이 객체가 답변을 데이터센터와 이소레이트 사이에서 공유하므로, R1 폴링과 그록 봇 콜백이 다른 곳에서 실행돼도 화면이 갱신됩니다.
 
@@ -85,7 +87,7 @@ QR JSON 형식(`docs/install-creation.example.json`):
 {
   "title": "Grok Bot",
   "url": "https://r1-grok-remote.YOUR-SUBDOMAIN.workers.dev/?v=20261202",
-  "description": "팀강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다",
+  "description": "팀장 강록 음성 호출: 사이드 버튼으로 말하고 답변을 화면과 소리로 받습니다",
   "iconUrl": "",
   "themeColor": "#FE5000"
 }
@@ -99,7 +101,7 @@ QR JSON 형식(`docs/install-creation.example.json`):
 
 | 경로 | 설명 |
 |---|---|
-| `GET /api/health` | `{ ok, webhookConfigured, pinRequired, version }` (PIN 없이 조회 가능, 시크릿 값은 노출 안 함) |
+| `GET /api/health` | `{ ok, webhookConfigured, pinRequired, version, replyStore }` (PIN 없이 조회 가능, 시크릿 값은 노출 안 함). `replyStore`는 `r2`, `durable`, `memory` 중 하나입니다. |
 | `POST /api/trigger` | 본문 `{ action: "voice"\|"briefing"\|"check"\|"ping", text, requestId? }`. `voice`/`briefing`/`check`는 그록 Webhook으로 `{ action, text, source: "rabbit-r1", sentAt, requestId, callbackUrl, replyToken }`를 보내고 `{ ok, status, action, requestId }`를 돌려줍니다. `replyToken`은 `v1.<만료 unix초 hex>.<hmac>`입니다. HMAC-SHA256 키는 `GROK_WEBHOOK_SECRET`이고, 메시지는 `v1.<requestId>.<만료초>`입니다. 만료는 약 10분입니다. 토큰은 응답에 넣지 않습니다. 같은 `requestId`로 `{ status: "pending", replyToken, createdAt }`를 약 10분 보관합니다. `requestId`가 없거나 형식이 아니면 서버가 만듭니다. `callbackUrl`은 요청 출처의 `/api/reply`입니다. `ping`은 업스트림을 호출하지 않고 토큰도 만들지 않습니다. |
 | `POST /api/reply` | 그록 봇 콜백. `Authorization: Bearer <GROK_WEBHOOK_SECRET>` 또는 raw body의 HMAC-SHA256(`X-Webhook-Signature-256`, hex 또는 `sha256=`). 그 대신 `Authorization: Bearer <replyToken>` 또는 본문 `replyToken`도 됩니다. 대기 기록이 보이면 그 토큰과 상수 시간으로 비교하고, 대기 기록이 없는 이소레이트에서는 서명을 검사합니다. 이미 답변이 저장됐으면 토큰은 거절됩니다(1회). 본문 `{ id, speaker, speakerName, text, audioBase64?, audioMime?, replyToken? }`. 답변을 저장하면 대기 기록을 덮어써서 토큰을 지우고 `latest`도 갱신합니다. `REPLIES` Durable Object가 있으면 거기에 저장하고, 없으면 메모리와 Cache API에 저장합니다. |
 | `GET /api/reply?id=<requestId>` | 대기 중 `{ ok: true, status: "pending" }`, 도착 후 `{ ok: true, status: "ready", reply }`. `replyToken`은 어느 응답에도 넣지 않습니다. `?latest=1`은 가장 최근 답변입니다. `REMOTE_PIN`이 있으면 `X-Remote-Pin`이 필요합니다. |
@@ -125,7 +127,7 @@ npm run dev     # 로컬 Worker + 정적 화면 (http://localhost:8792)
 
 ## 보안 메모
 
-- 저장소에는 시크릿이 없습니다. Cloudflare는 `wrangler secret put`, ChatGPT Sites는 Site Settings의 `GROK_WEBHOOK_SECRET`으로만 등록하세요. `.openai/hosting.json`은 커밋하지 마세요. 키가 노출됐다면 그록 봇에서 Webhook 키를 재발급한 뒤 시크릿을 다시 넣으세요.
+- 저장소에는 시크릿이 없습니다. Cloudflare는 `wrangler secret put`, ChatGPT Sites는 Site Settings의 `GROK_WEBHOOK_SECRET`으로만 등록하세요. `.openai/hosting.json`에는 `project_id`와 `r2` 바인딩 이름만 둡니다. 키가 노출됐다면 그록 봇에서 Webhook 키를 재발급한 뒤 시크릿을 다시 넣으세요.
 - 요청마다 만드는 `replyToken`은 웹훅 본문과 서버 저장소에만 있습니다. R1 응답과 `GET /api/reply`에는 넣지 않으며, 답변을 저장하는 순간 폐기됩니다. 봇 쪽에 정적 시크릿을 복사하지 않아도 이 토큰으로 `POST /api/reply`를 호출할 수 있습니다. 토큰은 `GROK_WEBHOOK_SECRET`으로 서명한 값이라, 콜백이 다른 이소레이트에 떨어져도 메모리 맵 없이 검증됩니다.
 - PIN 검증은 상수 시간 비교지만 별도 횟수 제한은 없으므로 PIN은 충분히 길게(6자리 이상) 설정하세요. 필요하면 Cloudflare 대시보드의 Rate limiting 규칙을 `/api/trigger`와 `/api/reply`에 추가하세요.
 - 답변 본문과 오디오는 메모리와 Cache API에 약 10분만 남습니다. 시크릿은 저장하지 않습니다.

@@ -41,7 +41,7 @@ function setStatus(text, state = 'idle', autoResetMs = 0) {
   statusEl.dataset.state = state;
   if (autoResetMs) statusTimer = setTimeout(() => setStatus(readyText(), 'idle'), autoResetMs);
 }
-let readyMessage = '길게 눌러 팀강록 호출';
+let readyMessage = '길게 눌러 팀장 강록 호출';
 const readyText = () => readyMessage;
 function setConn(kind) { connEl.className = `dot ${kind || ''}`; }
 
@@ -397,8 +397,8 @@ async function pollReply(requestId) {
   const gen = ++pollGen;
   const started = Date.now();
   let failures = 0;
-  showWait('팀강록이 답변 중...');
-  setStatus('팀강록이 답변 중...', 'sending');
+  showWait('팀장 강록이 답변 중...');
+  setStatus('팀장 강록이 답변 중...', 'sending');
   while (gen === pollGen) {
     if (Date.now() - started > POLL_TIMEOUT_MS) {
       if (gen !== pollGen) return;
@@ -432,7 +432,7 @@ async function sendVoice(text) {
   busy = true;
   stopPoll();
   stopSpeaking();
-  showWait('팀강록이 답변 중...');
+  showWait('팀장 강록이 답변 중...');
   setStatus('전송 중…', 'sending');
   try {
     const requestId = (globalThis.crypto && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : '';
@@ -489,7 +489,7 @@ async function checkHealth() {
     if (!data.webhookConfigured) { setConn('warn'); readyMessage = '서버 시크릿 미설정'; setStatus(readyMessage, 'warn'); return; }
     if (data.pinRequired && !pin) { setConn('warn'); readyMessage = 'PIN 필요 · ⚙에서 입력'; setStatus(readyMessage, 'warn'); return; }
     setConn('ok');
-    readyMessage = '길게 눌러 팀강록 호출';
+    readyMessage = '길게 눌러 팀장 강록 호출';
     setStatus(readyMessage, 'idle');
   } catch {
     setConn('err');

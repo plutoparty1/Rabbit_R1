@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=240, height=282, initial-scale=1.0, user-scalable=no">
   <link rel="icon" href="data:,">
-  <title>팀강록 음성</title>
+  <title>팀장 강록 음성</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <main id="app">
     <header>
-      <span class="brand">팀강록</span>
+      <span class="brand">팀장 강록</span>
       <span id="conn" class="dot" aria-hidden="true"></span>
       <button id="ping" class="mini" type="button" aria-label="연결 테스트">핑</button>
       <button id="gear" class="mini" type="button" aria-label="PIN 설정">⚙</button>
@@ -35,7 +35,7 @@
             <path fill="#f7f7f8" transform="translate(0.6 0.08)" d="M33.79,30.08 C48.66,15.2 70.57,11.45 88.86,18.99 C92.91,20.5 96.44,22.64 99.19,24.63 L83.91,31.69 C69.69,25.72 53.39,29.78 43.45,39.74 C30.01,53.2 27.29,76.53 43.05,91.6 L43.03,91.6 L0,130.08 C2.73,126.32 6.11,122.76 9.49,119.21 C9.9665,118.709 10.442825,118.2082 10.91708,117.707078 L11.4850711,117.105542 C20.269773,107.77831 28.0761,98.2672 22.71,85.21 C14.99,66.42 19.49,44.4 33.79,30.08 Z M135.52,0 C135.18,0.47 134.84,0.94 134.51,1.4 C120.34,20.93 113.43,30.48 118.98,54.38 L118.95,54.35 C122.78,70.62 118.69,88.66 105.47,101.89 C88.81,118.58 62.14,122.3 40.18,107.27 L55.49,100.17 C69.51,105.68 84.84,103.26 95.86,92.23 C106.88,81.19 109.36,65.12 103.82,51.75 C102.77,49.21 99.61,48.58 97.4,50.21 L52.35,83.51 L116.88,18.6 L116.88,18.66 Z"/>
           </svg>
         </div>
-        <p id="waitText">팀강록이 답변 중...</p>
+        <p id="waitText">팀장 강록이 답변 중...</p>
         <div class="row">
           <button id="waitCancel" type="button">취소</button>
           <button id="waitRetry" type="button" hidden>다시 요청</button>
@@ -62,7 +62,7 @@
     <footer id="status" role="status" aria-live="polite" data-state="idle">연결 확인 중…</footer>
 
     <div id="textModal" class="modal" hidden>
-      <label for="textInput">팀강록에게 말하기</label>
+      <label for="textInput">팀장 강록에게 말하기</label>
       <textarea id="textInput" maxlength="500" placeholder="말할 내용을 입력하세요"></textarea>
       <div class="row">
         <button id="textCancel" type="button">취소</button>

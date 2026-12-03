@@ -33,7 +33,7 @@ const BINARY_TYPES = {
 async function collect(dir, prefix = '') {
   const assets = {};
   for (const entry of await readdir(dir, { withFileTypes: true })) {
-    if (prefix === '' && entry.name === 'server') continue;
+    if (prefix === '' && (entry.name === 'server' || entry.name === '.openai')) continue;
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -80,4 +80,17 @@ const index = [
   '',
 ].join('\n');
 await writeFile(path.join(outDir, 'index.js'), index, 'utf8');
+
+const hostingPath = path.join(root, '.openai', 'hosting.json');
+let hosting = { d1: null, r2: 'REPLY_BLOBS' };
+try {
+  const parsed = JSON.parse(await readFile(hostingPath, 'utf8'));
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) hosting = { ...parsed, r2: 'REPLY_BLOBS' };
+} catch {
+  /* The committed manifest is the default. */
+}
+if (!('d1' in hosting)) hosting.d1 = null;
+const hostingOut = path.join(distDir, '.openai');
+await mkdir(hostingOut, { recursive: true });
+await writeFile(path.join(hostingOut, 'hosting.json'), JSON.stringify(hosting, null, 2) + '\n', 'utf8');
 console.log(`ChatGPT Sites bundle ready (${Object.keys(assets).length} static files).`);
