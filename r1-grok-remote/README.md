@@ -9,7 +9,7 @@ rabbit r1의 **Creation**으로 팀장 강록 그록 봇과 양방향 음성으�
 | 다시 듣기 / 정지 | 답변 화면의 버튼. 탭은 오디오 자동재생 제한을 푸는 제스처로도 쓰입니다 |
 
 - 말하면 Worker가 `requestId`, `callbackUrl`, 서명된 `replyToken`을 그록 웹훅에 함께 보냅니다. `replyToken`은 R1 응답에 넣지 않습니다. 화면은 `팀장 강록이 답변 중...`을 보여 주며 `GET /api/reply?id=`를 약 1.2초마다 확인합니다.
-- 답변이 오면 Grok 마크, 말한 강록의 이름 배지와 본문이 뜨고, 소리로 읽습니다. `audioBase64`가 있으면 그 오디오를 재생합니다. 없으면 R1 스피커(`PluginMessageHandler`, `useLLM` + `wantsR1Response`)가 문장을 그대로 읽습니다. 그 브리지가 없는 데스크톱 미리보기만 한국어 `speechSynthesis`를 씁니다. WebView의 `speechSynthesis`는 있어도 한국어가 나오지 않아 기기에서는 쓰지 않습니다.
+- 답변이 오면 Grok 마크, 말한 강록의 이름 배지와 본문이 뜨고, 같은 `<audio>`로 MP3를 재생합니다. 호출 버튼을 누르는 제스처에서 오디오를 미리 열어둡니다. 봇이 `audioBase64`를 주면 그 파일을 재생하고, 없으면 `GET /api/tts?id=`의 한국어 MP3를 재생합니다. 자동재생이 막히면 버튼이 `탭해서 듣기`로 바뀌고, 그 탭으로 같은 파일을 재생합니다. 파일 자체를 열지 못할 때만 R1 스피커와 `speechSynthesis`로 넘어갑니다.
 - 헤더의 **핑** 버튼은 Worker·PIN·시크릿 설정만 확인하며 그록 봇을 호출하지 않습니다. **⚙** 버튼은 PIN 입력용입니다.
 - 음성 인식은 R1 기본 음성 브리지(`CreationVoiceHandler`)를 쓰고, 없으면(데스크톱 미리보기 등) 글자 입력창으로 자동 전환됩니다.
 
@@ -63,7 +63,7 @@ npx wrangler secret put REMOTE_PIN            # (선택) 리모컨 PIN. 설정�
 npx wrangler deploy
 ```
 
-출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.4.0","replyStore":"durable"}`가 보이면 정상입니다. Sites 배포는 같은 버전에서 `"replyStore":"r2"`가 보여야 합니다.
+출력되는 `https://r1-grok-remote.<내서브도메인>.workers.dev` 주소를 복사합니다. 브라우저에서 `<주소>/api/health`를 열어 `{"ok":true,"webhookConfigured":true,"pinRequired":...,"version":"1.5.0","replyStore":"durable"}`가 보이면 정상입니다. Sites 배포는 같은 버전에서 `"replyStore":"r2"`가 보여야 합니다.
 
 `wrangler.jsonc`의 `REPLIES` 바인딩은 배포할 때 `ReplyBucket` Durable Object를 만듭니다. 추가 시크릿은 없습니다. 이 객체가 답변을 데이터센터와 이소레이트 사이에서 공유하므로, R1 폴링과 그록 봇 콜백이 다른 곳에서 실행돼도 화면이 갱신됩니다.
 
@@ -105,6 +105,7 @@ QR JSON 형식(`docs/install-creation.example.json`):
 | `POST /api/trigger` | 본문 `{ action: "voice"\|"briefing"\|"check"\|"ping", text, requestId? }`. `voice`/`briefing`/`check`는 그록 Webhook으로 `{ action, text, source: "rabbit-r1", sentAt, requestId, callbackUrl, replyToken }`를 보내고 `{ ok, status, action, requestId }`를 돌려줍니다. `replyToken`은 `v1.<만료 unix초 hex>.<hmac>`입니다. HMAC-SHA256 키는 `GROK_WEBHOOK_SECRET`이고, 메시지는 `v1.<requestId>.<만료초>`입니다. 만료는 약 10분입니다. 토큰은 응답에 넣지 않습니다. 같은 `requestId`로 `{ status: "pending", replyToken, createdAt }`를 약 10분 보관합니다. `requestId`가 없거나 형식이 아니면 서버가 만듭니다. `callbackUrl`은 요청 출처의 `/api/reply`입니다. `ping`은 업스트림을 호출하지 않고 토큰도 만들지 않습니다. |
 | `POST /api/reply` | 그록 봇 콜백. `Authorization: Bearer <GROK_WEBHOOK_SECRET>` 또는 raw body의 HMAC-SHA256(`X-Webhook-Signature-256`, hex 또는 `sha256=`). 그 대신 `Authorization: Bearer <replyToken>` 또는 본문 `replyToken`도 됩니다. 대기 기록이 보이면 그 토큰과 상수 시간으로 비교하고, 대기 기록이 없는 이소레이트에서는 서명을 검사합니다. 이미 답변이 저장됐으면 토큰은 거절됩니다(1회). 본문 `{ id, speaker, speakerName, text, audioBase64?, audioMime?, replyToken? }`. 답변을 저장하면 대기 기록을 덮어써서 토큰을 지우고 `latest`도 갱신합니다. `REPLIES` Durable Object가 있으면 거기에 저장하고, 없으면 메모리와 Cache API에 저장합니다. |
 | `GET /api/reply?id=<requestId>` | 대기 중 `{ ok: true, status: "pending" }`, 도착 후 `{ ok: true, status: "ready", reply }`. `replyToken`은 어느 응답에도 넣지 않습니다. `?latest=1`은 가장 최근 답변입니다. `REMOTE_PIN`이 있으면 `X-Remote-Pin`이 필요합니다. |
+| `GET /api/tts?id=<requestId>` | 저장된 답변의 MP3. `audioBase64`가 있으면 그 바이트를, 없으면 한국어 TTS로 만든 `audio/mpeg`을 돌려줍니다. `?text=`는 800자까지입니다. `Cache-Control: no-store`. `REMOTE_PIN`이 있으면 `X-Remote-Pin`이 필요합니다. TTS는 키 없는 Google Translate 음성을 180자 단위로 받아 이어 붙입니다. |
 | `OPTIONS /api/*` | CORS 사전 요청. `https://plutoparty1.github.io`만 허용(같은 출처 호스팅은 CORS 불필요) |
 
 R1 화면은 음성 호출만 보여 줍니다. `briefing`/`check`는 예전 클라이언트용으로 Worker에 남아 있습니다. 그록 웹훅을 기다리는 시간은 12초이고, 답변 폴링은 약 90초 뒤 타임아웃됩니다.

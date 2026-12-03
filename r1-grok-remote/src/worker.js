@@ -48,7 +48,9 @@ const CACHE_ORIGIN = 'https://r1-grok-remote.cache';
 
 // Same public address as wrangler.jsonc vars.GROK_WEBHOOK_URL. Not a secret.
 export const DEFAULT_GROK_WEBHOOK_URL = 'https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2';
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
+export const TTS_CHUNK_CHARS = 180;
+export const TTS_TEXT_MAX = 800;
 export const R2_BINDING = 'REPLY_BLOBS';
 
 function corsHeaders(request) {
@@ -800,6 +802,151 @@ async function handleTrigger(request, env) {
   }
 }
 
+const TTS_SOURCES = [
+  text => `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=ko&q=${encodeURIComponent(text)}`,
+  text => `https://translate.google.com/translate_tts?ie=UTF-8&tl=ko&client=tw-ob&q=${encodeURIComponent(text)}`,
+];
+
+export function splitTtsText(text, limit = TTS_CHUNK_CHARS) {
+  const clean = String(text || '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return [];
+  const chunks = [];
+  let start = 0;
+  while (start < clean.length) {
+    if (clean.length - start <= limit) {
+      chunks.push(clean.slice(start));
+      break;
+    }
+    const window = clean.slice(start, start + limit);
+    let cut = -1;
+    for (const mark of ['\n', '。', '.', '!', '?', '…', ' ']) {
+      const at = window.lastIndexOf(mark);
+      if (at > limit * 0.4) cut = Math.max(cut, at + 1);
+    }
+    if (cut < 1) cut = limit;
+    const piece = clean.slice(start, start + cut).trim();
+    if (piece) chunks.push(piece);
+    start += cut;
+    while (clean[start] === ' ') start += 1;
+  }
+  return chunks;
+}
+
+function bytesFromBase64(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function isMpeg(bytes, contentType) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 2) return false;
+  if (contentType && /audio\/(?:mpeg|mp3)/i.test(contentType)) return true;
+  return bytes[0] === 0xFF && (bytes[1] & 0xE0) === 0xE0;
+}
+
+function ttsFail(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+async function fetchTtsChunk(text, fetchImpl) {
+  let last = ttsFail('tts_failed');
+  for (const source of TTS_SOURCES) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetchImpl(source(text), {
+        headers: {
+          Accept: 'audio/mpeg',
+          'User-Agent': 'Mozilla/5.0',
+          Referer: 'https://translate.google.com/',
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        last = ttsFail('tts_failed');
+        continue;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!isMpeg(bytes, res.headers.get('content-type'))) {
+        last = ttsFail('tts_failed');
+        continue;
+      }
+      return bytes;
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw ttsFail('tts_timeout');
+      last = ttsFail('tts_failed');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw last;
+}
+
+export async function synthesizeKoreanMpeg(text, fetchImpl = globalThis.fetch) {
+  const parts = splitTtsText(text).map(part => part.slice(0, TTS_CHUNK_CHARS)).filter(Boolean);
+  if (!parts.length) throw ttsFail('empty_text');
+  const pieces = [];
+  for (const part of parts) pieces.push(await fetchTtsChunk(part, fetchImpl));
+  const total = pieces.reduce((sum, piece) => sum + piece.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const piece of pieces) {
+    out.set(piece, offset);
+    offset += piece.length;
+  }
+  return out;
+}
+
+function audioResponse(request, bytes, type) {
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      ...corsHeaders(request),
+      'Content-Type': type || 'audio/mpeg',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+async function handleTts(request, env) {
+  const pinError = checkPin(request, env);
+  if (pinError) return json(request, { ok: false, error: pinError }, 401);
+  const url = new URL(request.url);
+  const id = normalizeRequestId(url.searchParams.get('id') || '');
+  const queryText = url.searchParams.get('text');
+  try {
+    if (id) {
+      const record = await readReply(env, id, false);
+      if (!record || record.status === 'pending') return json(request, { ok: false, error: 'not_ready' }, 404);
+      if (record.audioBase64) {
+        try {
+          const bytes = bytesFromBase64(record.audioBase64);
+          if (bytes.length) return audioResponse(request, bytes, record.audioMime || 'audio/mpeg');
+        } catch { /* synthesize the text instead */ }
+      }
+      const text = String(record.text || '').trim().slice(0, TTS_TEXT_MAX);
+      if (!text) return json(request, { ok: false, error: 'empty_text' }, 400);
+      const bytes = await synthesizeKoreanMpeg(text);
+      return audioResponse(request, bytes, 'audio/mpeg');
+    }
+    if (typeof queryText === 'string' && queryText.trim()) {
+      const text = queryText.trim();
+      if (text.length > TTS_TEXT_MAX) return json(request, { ok: false, error: 'text_too_long' }, 400);
+      const bytes = await synthesizeKoreanMpeg(text);
+      return audioResponse(request, bytes, 'audio/mpeg');
+    }
+  } catch (error) {
+    const code = error && error.code === 'tts_timeout' ? 'tts_timeout' : 'tts_failed';
+    return json(request, { ok: false, error: code }, code === 'tts_timeout' ? 504 : 502);
+  }
+  return json(request, { ok: false, error: 'missing_text' }, 400);
+}
+
 async function handleReplyPost(request, env) {
   const raw = await readRaw(request, MAX_REPLY_BYTES);
   if (raw.error) return json(request, { ok: false, error: raw.error }, 413);
@@ -880,6 +1027,11 @@ export function createFetch(embeddedAssets = null) {
       if (request.method === 'POST') return handleReplyPost(request, env);
       if (request.method === 'GET') return handleReplyGet(request, env);
       return json(request, { ok: false, error: 'method_not_allowed' }, 405);
+    }
+
+    if (url.pathname === '/api/tts') {
+      if (request.method !== 'GET') return json(request, { ok: false, error: 'method_not_allowed' }, 405);
+      return handleTts(request, env);
     }
 
     return json(request, { ok: false, error: 'not_found' }, 404);
