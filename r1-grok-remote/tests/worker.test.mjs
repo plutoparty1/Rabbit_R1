@@ -13,8 +13,12 @@ import worker, {
   createMemoryNamespace,
   createMemoryR2Bucket,
   createReplyStore,
+  TTS_CHUNK_CHARS,
+  TTS_TEXT_MAX,
   mintReplyToken,
   replyStore,
+  splitTtsText,
+  synthesizeKoreanMpeg,
   verifyReplyToken,
 } from '../src/worker.js';
 
@@ -922,6 +926,98 @@ test('R2 shows a reply written in one region to a wiped device isolate', async (
     assert.equal(reused.status, 401);
     const still = await (await worker.fetch(new Request('https://example.test/api/reply?id=region-reply-01'), env)).json();
     assert.equal(still.reply.text, '한국에서도 보여');
+  } finally {
+    restore();
+    replyStore.forgetMemory();
+  }
+});
+
+test('splitTtsText keeps Korean chunks inside the upstream limit', () => {
+  assert.deepEqual(splitTtsText('  안녕  '), ['안녕']);
+  assert.deepEqual(splitTtsText(''), []);
+  const solid = '가'.repeat(TTS_CHUNK_CHARS + 5);
+  const parts = splitTtsText(solid);
+  assert.deepEqual(parts, ['가'.repeat(TTS_CHUNK_CHARS), '가가가가가']);
+  assert.ok(parts.every(part => part.length <= TTS_CHUNK_CHARS));
+  const spaced = `${'가'.repeat(100)} ${'나'.repeat(100)}`;
+  const broken = splitTtsText(spaced);
+  assert.deepEqual(broken, ['가'.repeat(100), '나'.repeat(100)]);
+});
+
+test('tts serves stored audio and proxies Korean mpeg without a new key', async () => {
+  replyStore.forgetMemory();
+  const mpeg = (bytes, type = 'audio/mpeg') => new Response(bytes, { status: 200, headers: { 'content-type': type } });
+  const calls = [];
+  const restore = mockFetch(async (url) => {
+    const target = String(url);
+    calls.push(target);
+    if (target.includes('translate.googleapis.com')) return new Response('no', { status: 503 });
+    if (target.includes('translate.google.com/translate_tts')) {
+      const q = new URL(target).searchParams.get('q');
+      if (q === '실패') return new Response('no', { status: 500 });
+      return mpeg(Uint8Array.from([0xFF, 0xF3, ...new TextEncoder().encode(q)]));
+    }
+    return new Response('unexpected', { status: 500 });
+  });
+  const tts = (path, headers) => worker.fetch(new Request('https://example.test' + path, { headers }), base);
+  try {
+    assert.equal((await worker.fetch(new Request('https://example.test/api/tts', { method: 'POST' }), base)).status, 405);
+    assert.equal((await tts('/api/tts')).status, 400);
+    assert.equal((await tts('/api/tts?text=' + '가'.repeat(TTS_TEXT_MAX + 1))).status, 400);
+
+    const direct = await synthesizeKoreanMpeg('안녕하세요', async (url) => {
+      assert.equal(String(url).includes('tl=ko'), true);
+      return mpeg(Uint8Array.from([9, 9]));
+    });
+    assert.deepEqual([...direct], [9, 9]);
+    const longText = '가'.repeat(TTS_CHUNK_CHARS + 3);
+    const joined = await synthesizeKoreanMpeg(longText, async (url) => {
+      const q = new URL(String(url)).searchParams.get('q');
+      return mpeg(new TextEncoder().encode(q));
+    });
+    assert.equal(joined.length, new TextEncoder().encode(longText).length);
+
+    const spoken = await tts('/api/tts?text=' + encodeURIComponent('첫 문장. 둘째 문장'));
+    assert.equal(spoken.status, 200);
+    assert.equal(spoken.headers.get('content-type'), 'audio/mpeg');
+    assert.equal(spoken.headers.get('cache-control'), 'no-store');
+    const body = new Uint8Array(await spoken.arrayBuffer());
+    assert.equal(body[0], 0xFF);
+    assert.equal(body[1], 0xF3);
+    assert.ok(calls.some(url => url.includes('translate.googleapis.com')));
+    assert.ok(calls.some(url => url.includes('client=tw-ob')));
+
+    const failed = await tts('/api/tts?text=실패');
+    assert.equal(failed.status, 502);
+    assert.equal((await failed.json()).error, 'tts_failed');
+
+    const audio = 'aGk=';
+    const posted = await worker.fetch(new Request('https://example.test/api/reply', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${base.GROK_WEBHOOK_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'tts-audio-0001', text: '저장음성', audioBase64: audio, audioMime: 'audio/mpeg' }),
+    }), base);
+    assert.equal(posted.status, 200);
+    const before = calls.length;
+    const stored = await tts('/api/tts?id=tts-audio-0001');
+    assert.equal(stored.headers.get('content-type'), 'audio/mpeg');
+    assert.equal(new TextDecoder().decode(await stored.arrayBuffer()), 'hi');
+    assert.equal(calls.length, before);
+
+    const textReply = await worker.fetch(new Request('https://example.test/api/reply', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${base.GROK_WEBHOOK_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'tts-text-00001', text: '본문만' }),
+    }), base);
+    assert.equal(textReply.status, 200);
+    calls.length = 0;
+    const synthesized = await tts('/api/tts?id=tts-text-00001');
+    assert.equal(synthesized.status, 200);
+    assert.ok(calls.some(url => url.includes('q=' + encodeURIComponent('본문만'))));
+
+    const locked = await worker.fetch(new Request('https://example.test/api/tts?text=잠김'), { ...base, REMOTE_PIN: '1234' });
+    assert.equal(locked.status, 401);
+    assert.equal((await worker.fetch(new Request('https://example.test/api/tts?id=missing-id'), base)).status, 404);
   } finally {
     restore();
     replyStore.forgetMemory();

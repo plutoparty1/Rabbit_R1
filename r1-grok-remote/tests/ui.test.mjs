@@ -44,9 +44,13 @@ test('voice screen drops briefing and listing buttons', async () => {
   assert.match(app, /deviceSpeakPayload/);
   assert.match(app, /normalizeHeard\(data\.transcript\)/);
   const speakBody = app.slice(app.indexOf('async function speakReply'));
+  const audioAt = speakBody.indexOf('ttsUrl(reply.id)');
   const deviceAt = speakBody.indexOf('speakOnDevice(text)');
   const synthAt = speakBody.indexOf('speakSynthesis(text, token)');
-  assert.ok(deviceAt > 0 && synthAt > deviceAt);
+  assert.ok(audioAt > 0 && deviceAt > audioAt && synthAt > deviceAt);
+  assert.match(speakBody, /result === 'blocked'/);
+  assert.match(app, /currentTime = 0/);
+  assert.match(app, /SILENT_WAV/);
   assert.equal(app.includes("speechSynthesis.speak === 'function' && typeof window.SpeechSynthesisUtterance"), false);
   assert.match(app, /ko-KR/);
   assert.ok(html.includes(GROK_MARK_PATH));

@@ -4,13 +4,13 @@
 //  - no AbortSignal.timeout(); manual AbortController + setTimeout
 //  - window.creationStorage is injected late: retry 5 x 100ms, IndexedDB backup
 //
-// Speaking: play audioBase64 through <audio>, then WebAudio if that play() fails.
-// On the r1, window.speechSynthesis exists but does not speak Korean from a
-// poll callback, so text is sent to the device speaker first
-// (PluginMessageHandler + wantsR1Response). speechSynthesis is the desktop
-// fallback when that bridge is absent.
+// Speaking: play a real MP3 in the one <audio> element. Unlock that element
+// during the call tap, then point it at audioBase64 or /api/tts when the
+// reply arrives. If autoplay blocks play(), the replay button becomes
+// "탭해서 듣기". Device speech and speechSynthesis run only when the file
+// itself cannot be decoded.
 import { SPEAKERS, resolveSpeaker, avatarSvg } from './speakers.mjs';
-import { deviceSpeakPayload, normalizeHeard } from './speak.mjs';
+import { SILENT_WAV, TAP_LABEL, deviceSpeakPayload, normalizeHeard, ttsUrl } from './speak.mjs';
 
 const $ = id => document.getElementById(id);
 const statusEl = $('status');
@@ -33,6 +33,7 @@ let speakGen = 0;
 let audioCtx = null;
 let audioNode = null;
 let audioUrl = '';
+let playSettle = null;
 
 /* ---------- status bar ---------- */
 function setStatus(text, state = 'idle', autoResetMs = 0) {
@@ -153,7 +154,14 @@ function sleep(ms) {
 }
 
 /* ---------- audio unlock + playback ---------- */
+function setReplayLabel(text) {
+  const button = $('replay');
+  if (button) button.textContent = text;
+}
+
 function unlockAudio() {
+  // Called synchronously from the call tap / PTT gesture. play() has to start
+  // on this same <audio> before the reply poll later calls play() again.
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (Ctx) {
@@ -168,19 +176,22 @@ function unlockAudio() {
     }
   } catch { /* WebAudio is optional */ }
   try {
+    player.playsInline = true;
+    player.setAttribute('playsinline', '');
     if (!player.dataset.unlocked) {
       player.muted = true;
-      player.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+      player.src = SILENT_WAV;
       const played = player.play();
       const finish = () => {
         try { player.pause(); } catch { /* ignore */ }
         player.muted = false;
+        player.volume = 1;
         player.dataset.unlocked = '1';
       };
       if (played && typeof played.then === 'function') played.then(finish, finish);
       else finish();
     }
-  } catch { /* replay button is the gesture fallback */ }
+  } catch { /* the replay tap is the gesture fallback */ }
   try {
     const synth = window.speechSynthesis;
     if (synth && typeof window.SpeechSynthesisUtterance === 'function' && !player.dataset.speechUnlocked) {
@@ -200,11 +211,15 @@ function setSpeaking(on) {
 }
 
 function stopAudioGraph() {
+  const finish = playSettle;
+  playSettle = null;
   try {
     player.onended = null;
     player.onerror = null;
     player.pause();
+    player.currentTime = 0;
   } catch { /* ignore */ }
+  if (finish) finish('cancelled');
   try { if (audioNode) { audioNode.onended = null; audioNode.stop(); } } catch { /* already stopped */ }
   audioNode = null;
   if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = ''; }
@@ -215,6 +230,7 @@ function stopSpeaking() {
   speakGen += 1;
   stopAudioGraph();
   setSpeaking(false);
+  setReplayLabel('다시 듣기');
 }
 
 function bytesFromBase64(value) {
@@ -224,24 +240,45 @@ function bytesFromBase64(value) {
   return bytes;
 }
 
-function playElement(bytes, mime, token) {
-  return new Promise((resolve, reject) => {
-    if (audioUrl) URL.revokeObjectURL(audioUrl);
-    audioUrl = URL.createObjectURL(new Blob([bytes], { type: mime || 'audio/mpeg' }));
-    player.muted = false;
-    player.src = audioUrl;
-    const finish = ok => {
+function beginPlayback(token) {
+  return new Promise(resolve => {
+    playSettle = result => {
+      playSettle = null;
       player.onended = null;
       player.onerror = null;
-      if (token !== speakGen) resolve(false);
-      else if (ok) resolve(true);
-      else reject(new Error('audio'));
+      resolve(token !== speakGen ? 'cancelled' : result);
     };
-    player.onended = () => finish(true);
-    player.onerror = () => finish(false);
-    const played = player.play();
-    if (played && typeof played.catch === 'function') played.catch(() => finish(false));
+    player.onended = () => { if (playSettle) playSettle('ended'); };
+    player.onerror = () => { if (playSettle) playSettle('decode'); };
+    let played;
+    try { played = player.play(); }
+    catch (error) {
+      if (playSettle) playSettle(error && error.name === 'NotAllowedError' ? 'blocked' : 'decode');
+      return;
+    }
+    if (played && typeof played.catch === 'function') {
+      played.catch(error => {
+        if (playSettle) playSettle(error && error.name === 'NotAllowedError' ? 'blocked' : 'decode');
+      });
+    }
   });
+}
+
+function playElement(bytes, mime, token) {
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = URL.createObjectURL(new Blob([bytes], { type: mime || 'audio/mpeg' }));
+  player.muted = false;
+  player.volume = 1;
+  player.src = audioUrl;
+  return beginPlayback(token);
+}
+
+function playRemote(url, token) {
+  if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = ''; }
+  player.muted = false;
+  player.volume = 1;
+  player.src = url;
+  return beginPlayback(token);
 }
 
 async function playWebAudio(bytes, token) {
@@ -335,24 +372,31 @@ async function speakReply(reply) {
   stopAudioGraph();
   speakGen = token;
   setSpeaking(true);
+  setReplayLabel('다시 듣기');
   const text = String(reply?.text || '').trim();
   try {
+    let result = 'decode';
     if (reply?.audioBase64) {
       let bytes = null;
       try { bytes = bytesFromBase64(reply.audioBase64); } catch { bytes = null; }
-      if (bytes) {
-        try {
-          const played = await playElement(bytes, reply.audioMime, token);
-          if (token !== speakGen) return;
-          if (played) return;
-        } catch { /* WebAudio below */ }
+      if (bytes) result = await playElement(bytes, reply.audioMime, token);
+    } else if (reply?.id) {
+      result = await playRemote(ttsUrl(reply.id), token);
+    }
+    if (token !== speakGen || result === 'cancelled') return;
+    if (result === 'ended') return;
+    if (result === 'blocked') {
+      setReplayLabel(TAP_LABEL);
+      setStatus('탭해서 듣기', 'warn', 8000);
+      return;
+    }
+    if (reply?.audioBase64) {
+      try {
+        const bytes = bytesFromBase64(reply.audioBase64);
+        const played = await playWebAudio(bytes, token);
         if (token !== speakGen) return;
-        try {
-          const played = await playWebAudio(bytes, token);
-          if (token !== speakGen) return;
-          if (played) return;
-        } catch { /* spoken fallback below */ }
-      }
+        if (played) return;
+      } catch { /* device voice below */ }
     }
     if (!text || token !== speakGen) return;
     let onDevice = false;

@@ -1,6 +1,22 @@
-// Rabbit R1 speaks through PluginMessageHandler, not the WebView speech engine.
-// wantsR1Response only talks when useLLM is true, and the device reads the
-// LLM reply. The instruction asks that reply to be the text itself.
+// The r1 WebView plays real MP3 through one <audio> element. The device
+// speaker bridge and speechSynthesis are only used when that file fails to load.
+// wantsR1Response still needs useLLM, and the instruction asks for a verbatim read.
+
+export const REPLAY_LABEL = '다시 듣기';
+export const TAP_LABEL = '탭해서 듣기';
+export const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+
+export function ttsUrl(id) {
+  return '/api/tts?id=' + encodeURIComponent(id);
+}
+
+export function replyAudioPlan(reply) {
+  if (reply && typeof reply.audioBase64 === 'string' && reply.audioBase64) {
+    return { kind: 'bytes', mime: reply.audioMime || 'audio/mpeg' };
+  }
+  if (reply && typeof reply.id === 'string' && reply.id) return { kind: 'url', url: ttsUrl(reply.id) };
+  return null;
+}
 
 export const DEVICE_READ_INSTRUCTION = '다음 문장을 다른 말 없이 한국어로 그대로 읽어 주세요.';
 export const DEVICE_SPEAK_LIMIT = 800;
