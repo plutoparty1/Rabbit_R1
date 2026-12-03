@@ -4,7 +4,20 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import worker, { DEFAULT_GROK_WEBHOOK_URL, VERSION, createFetch, createReplyStore, replyStore } from '../src/worker.js';
+import worker, {
+  DEFAULT_GROK_WEBHOOK_URL,
+  REPLY_TTL_MS,
+  VERSION,
+  ReplyBucket,
+  createFetch,
+  createMemoryNamespace,
+  createReplyStore,
+  mintReplyToken,
+  replyStore,
+  verifyReplyToken,
+} from '../src/worker.js';
+
+const REPLY_TOKEN_RE = /^v1\.[0-9a-f]{1,16}\.[0-9a-f]{64}$/;
 
 const execFileAsync = promisify(execFile);
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -205,7 +218,7 @@ test('build.mjs serves embedded UI without env.ASSETS and keeps the webhook defa
     assert.equal(triggered.action, 'briefing');
     assert.equal(builtPayload.requestId, triggered.requestId);
     assert.equal(builtPayload.callbackUrl, 'https://example.test/api/reply');
-    assert.match(builtPayload.replyToken, /^[0-9a-f]{64}$/);
+    assert.match(builtPayload.replyToken, REPLY_TOKEN_RE);
     assert.equal('replyToken' in triggered, false);
     assert.equal(JSON.stringify(triggered).includes(builtPayload.replyToken), false);
     assert.equal(seen.url, DEFAULT_GROK_WEBHOOK_URL);
@@ -497,7 +510,7 @@ test('one-time replyToken is forwarded, accepted once, and never returned', asyn
     assert.equal(client.requestId, 'reply-token-01');
     assert.equal('replyToken' in client, false);
     const token = seen[0].replyToken;
-    assert.match(token, /^[0-9a-f]{64}$/);
+    assert.match(token, REPLY_TOKEN_RE);
     assert.equal(seen[0].requestId, 'reply-token-01');
     assert.equal(seen[0].callbackUrl, 'https://example.test/api/reply');
     assert.equal(JSON.stringify(client).includes(token), false);
@@ -519,7 +532,7 @@ test('one-time replyToken is forwarded, accepted once, and never returned', asyn
     const second = await (await worker.fetch(post({ action: 'voice', text: '다른', requestId: 'reply-token-02' }), base)).json();
     assert.equal('replyToken' in second, false);
     const token2 = seen[1].replyToken;
-    assert.match(token2, /^[0-9a-f]{64}$/);
+    assert.match(token2, REPLY_TOKEN_RE);
     assert.notEqual(token2, token);
     assert.equal(JSON.stringify(second).includes(token2), false);
 
@@ -615,4 +628,240 @@ test('one-time replyToken is forwarded, accepted once, and never returned', asyn
     restore();
     replyStore.forgetMemory();
   }
+});
+
+test('signed replyToken survives a cold isolate that never saw the pending record', async () => {
+  const device = createReplyStore({ getCache: async () => null });
+  const callback = createReplyStore({ getCache: async () => null });
+  const seen = [];
+  const restore = mockFetch(async (url, init) => {
+    seen.push(JSON.parse(init.body));
+    return new Response('{}', { status: 202 });
+  });
+  const postReply = (env, body, headers = {}) => worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  }), env);
+  try {
+    const triggered = await worker.fetch(
+      post({ action: 'voice', text: '콜드', requestId: 'cold-reply-01' }),
+      { ...base, REPLY_STORE: device },
+    );
+    const client = await triggered.json();
+    const token = seen[0].replyToken;
+    assert.match(token, REPLY_TOKEN_RE);
+    assert.equal(JSON.stringify(client).includes(token), false);
+    assert.equal(await verifyReplyToken(base.GROK_WEBHOOK_SECRET, 'cold-reply-01', token), true);
+    assert.equal((await device.get('cold-reply-01')).replyToken, token);
+    assert.equal(await callback.get('cold-reply-01'), null);
+
+    const wrong = await postReply(
+      { ...base, REPLY_STORE: callback },
+      { id: 'cold-reply-01', text: '위조', replyToken: flipToken(token) },
+    );
+    assert.equal(wrong.status, 401);
+    assert.equal(await callback.get('cold-reply-01'), null);
+
+    const otherId = await postReply(
+      { ...base, REPLY_STORE: callback },
+      { id: 'cold-reply-02', text: '다른 요청', replyToken: token },
+    );
+    assert.equal(otherId.status, 401);
+
+    const posted = await postReply(
+      { ...base, REPLY_STORE: callback },
+      { id: 'cold-reply-01', speaker: 'team', speakerName: '팀강록', text: '다른 이소레이트', replyToken: token },
+    );
+    assert.deepEqual(await posted.json(), { ok: true, id: 'cold-reply-01' });
+    assert.equal((await callback.get('cold-reply-01')).text, '다른 이소레이트');
+    assert.equal((await callback.get('cold-reply-01')).replyToken, undefined);
+    assert.equal((await device.get('cold-reply-01')).status, 'pending');
+
+    const bearer = await mintReplyToken(base.GROK_WEBHOOK_SECRET, 'cold-bearer-01', Date.now() + 60_000);
+    const byHeader = await postReply(
+      { ...base, REPLY_STORE: callback },
+      { id: 'cold-bearer-01', text: '헤더 토큰' },
+      { Authorization: `Bearer ${bearer}` },
+    );
+    assert.equal(byHeader.status, 200);
+    const heard = await (await worker.fetch(
+      new Request('https://example.test/api/reply?id=cold-bearer-01'),
+      { ...base, REPLY_STORE: callback },
+    )).text();
+    assert.equal(JSON.parse(heard).reply.text, '헤더 토큰');
+    assert.equal(heard.includes(bearer), false);
+
+    const again = await postReply(
+      { ...base, REPLY_STORE: callback },
+      { id: 'cold-reply-01', text: '재사용', replyToken: token },
+      { Authorization: `Bearer ${token}` },
+    );
+    assert.equal(again.status, 401);
+    assert.equal((await callback.get('cold-reply-01')).text, '다른 이소레이트');
+  } finally {
+    restore();
+    replyStore.forgetMemory();
+  }
+});
+
+test('a different signed token cannot replace the pending token on that store', async () => {
+  replyStore.forgetMemory();
+  const seen = [];
+  const restore = mockFetch(async (url, init) => {
+    seen.push(JSON.parse(init.body));
+    return new Response('{}', { status: 202 });
+  });
+  try {
+    await worker.fetch(post({ action: 'voice', text: '보관', requestId: 'held-token-01' }), base);
+    const issued = seen[0].replyToken;
+    const extra = await mintReplyToken(base.GROK_WEBHOOK_SECRET, 'held-token-01', Date.now() + 60_000);
+    assert.notEqual(extra, issued);
+    assert.equal(await verifyReplyToken(base.GROK_WEBHOOK_SECRET, 'held-token-01', extra), true);
+    const rejected = await worker.fetch(new Request('https://example.test/api/reply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'held-token-01', text: '다른 서명', replyToken: extra }),
+    }), base);
+    assert.equal(rejected.status, 401);
+    assert.equal((await replyStore.get('held-token-01')).replyToken, issued);
+
+    replyStore.forgetMemory();
+    const accepted = await worker.fetch(new Request('https://example.test/api/reply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'held-token-01', text: '메모리 없음', replyToken: issued }),
+    }), base);
+    assert.equal(accepted.status, 200);
+    assert.equal((await replyStore.get('held-token-01')).text, '메모리 없음');
+  } finally {
+    restore();
+    replyStore.forgetMemory();
+  }
+});
+
+test('expired, overlong, and tampered reply tokens are rejected with no stored reply', async () => {
+  replyStore.forgetMemory();
+  const id = 'reply-expiry-01';
+  const expired = await mintReplyToken(base.GROK_WEBHOOK_SECRET, id, Date.now() - 60_000);
+  const tooFar = await mintReplyToken(base.GROK_WEBHOOK_SECRET, id, Date.now() + REPLY_TTL_MS + 10 * 60_000);
+  const fresh = await mintReplyToken(base.GROK_WEBHOOK_SECRET, id, Date.now() + 60_000);
+  assert.equal(await verifyReplyToken(base.GROK_WEBHOOK_SECRET, id, expired), false);
+  assert.equal(await verifyReplyToken(base.GROK_WEBHOOK_SECRET, id, tooFar), false);
+  assert.equal(await verifyReplyToken(base.GROK_WEBHOOK_SECRET, id, fresh), true);
+  assert.equal(await verifyReplyToken(base.GROK_WEBHOOK_SECRET, 'reply-expiry-02', fresh), false);
+  assert.equal(await verifyReplyToken('', id, fresh), false);
+
+  const postToken = token => worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, text: '만료', replyToken: token }),
+  }), base);
+  assert.equal((await postToken(expired)).status, 401);
+  assert.equal((await postToken(tooFar)).status, 401);
+  assert.equal((await postToken(flipToken(fresh))).status, 401);
+  assert.equal(await replyStore.get(id), null);
+  assert.equal((await postToken(fresh)).status, 200);
+  assert.equal((await replyStore.get(id)).text, '만료');
+  replyStore.forgetMemory();
+});
+
+test('durable reply bucket shares a callback with the device isolate', async () => {
+  replyStore.forgetMemory();
+  const ns = createMemoryNamespace();
+  const env = { ...base, REPLIES: ns };
+  const seen = [];
+  const restore = mockFetch(async (url, init) => {
+    seen.push(JSON.parse(init.body));
+    return new Response('{}', { status: 202 });
+  });
+  const replyUrl = id => `https://example.test/api/reply?id=${id}`;
+  const postReply = (body, headers = {}) => worker.fetch(new Request('https://example.test/api/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  }), env);
+  try {
+    const triggered = await worker.fetch(post({ action: 'voice', text: '공유', requestId: 'shared-reply-01' }), env);
+    const client = await triggered.json();
+    const token = seen[0].replyToken;
+    assert.match(token, REPLY_TOKEN_RE);
+    assert.equal(JSON.stringify(client).includes(token), false);
+    assert.equal(await replyStore.get('shared-reply-01'), null);
+
+    replyStore.forgetMemory();
+    const posted = await postReply({
+      id: 'shared-reply-01',
+      speaker: 'dev',
+      speakerName: '개발자 강록',
+      text: '글로벌 저장',
+      replyToken: token,
+    });
+    assert.equal(posted.status, 200);
+    replyStore.forgetMemory();
+
+    const readyText = await (await worker.fetch(new Request(replyUrl('shared-reply-01')), env)).text();
+    const ready = JSON.parse(readyText);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.reply.text, '글로벌 저장');
+    assert.equal(ready.reply.speakerName, '개발자 강록');
+    assert.equal(readyText.includes(token), false);
+    assert.equal(readyText.includes('replyToken'), false);
+    const latest = await (await worker.fetch(new Request('https://example.test/api/reply?latest=1'), env)).json();
+    assert.equal(latest.reply.id, 'shared-reply-01');
+
+    const reused = await postReply(
+      { id: 'shared-reply-01', text: '다시', replyToken: token },
+      { Authorization: `Bearer ${token}` },
+    );
+    assert.equal(reused.status, 401);
+    const still = await (await worker.fetch(new Request(replyUrl('shared-reply-01')), env)).json();
+    assert.equal(still.reply.text, '글로벌 저장');
+
+    const lone = await mintReplyToken(base.GROK_WEBHOOK_SECRET, 'shared-cold-01', Date.now() + 90_000);
+    const cold = await postReply({ id: 'shared-cold-01', text: '대기 기록 없이', replyToken: lone });
+    assert.equal(cold.status, 200);
+    replyStore.forgetMemory();
+    const coldReady = await (await worker.fetch(new Request(replyUrl('shared-cold-01')), env)).json();
+    assert.equal(coldReady.reply.text, '대기 기록 없이');
+    assert.equal(await replyStore.get('shared-cold-01'), null);
+  } finally {
+    restore();
+    replyStore.forgetMemory();
+  }
+});
+
+test('ReplyBucket class stores a reply through its storage binding', async () => {
+  const map = new Map();
+  const storage = {
+    async get(key) { return map.get(key); },
+    async put(key, value) { map.set(key, value); },
+    async delete(key) { map.delete(key); },
+  };
+  const bucket = new ReplyBucket({ storage });
+  const expiresAt = Date.now() + 60_000;
+  const put = await bucket.fetch(new Request('https://reply-bucket.internal/put', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: 'bucket-class-01',
+      status: 'pending',
+      replyToken: 'v1.aa.bb',
+      expiresAt,
+    }),
+  }));
+  assert.equal(put.status, 200);
+  const pending = await (await bucket.fetch(new Request('https://reply-bucket.internal/get?id=bucket-class-01'))).json();
+  assert.equal(pending.replyToken, 'v1.aa.bb');
+  assert.equal(await (await bucket.fetch(new Request('https://reply-bucket.internal/latest'))).json(), null);
+
+  const ready = await bucket.fetch(new Request('https://reply-bucket.internal/put', {
+    method: 'POST',
+    body: JSON.stringify({ id: 'bucket-class-01', text: '클래스', expiresAt }),
+  }));
+  assert.equal(ready.status, 200);
+  const got = await (await bucket.fetch(new Request('https://reply-bucket.internal/get?id=bucket-class-01'))).json();
+  assert.equal(got.text, '클래스');
+  assert.equal(got.replyToken, undefined);
+  const latest = await (await bucket.fetch(new Request('https://reply-bucket.internal/latest'))).json();
+  assert.equal(latest.text, '클래스');
 });

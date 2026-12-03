@@ -4,15 +4,21 @@
 // Creation and relays /api/trigger server-side, so the webhook secret only lives
 // in hosting secrets (never in the repo, QR or device).
 //
-// The bot calls back POST /api/reply. Replies are kept for about 10 minutes in
-// caches.default (synthetic cache URLs) with an in-memory Map for the same
-// isolate and for local Node/tests where caches.default does not exist.
+// The bot calls back POST /api/reply. Replies live for about 10 minutes.
+// Prefer the REPLIES Durable Object when it is bound: that object is global,
+// so the r1 poll and the bot callback can land on different isolates or colos.
+// caches.default (synthetic cache URLs) plus an in-memory Map cover hosts
+// with no Durable Object binding, including local Node tests. The cache does
+// not replicate outside its colo, and the Map does not leave its isolate.
 //
-// Each forwarded /api/trigger mints a one-time replyToken, stores it on the
-// pending record for that requestId, and sends it only in the webhook payload.
-// POST /api/reply still accepts the static webhook secret, and also accepts
-// that token once (Authorization: Bearer or JSON replyToken). Storing the
-// reply overwrites the pending record so the token cannot be reused and is
+// Each forwarded /api/trigger mints a replyToken and sends it only in the
+// webhook payload. The token is v1.<expiry hex>.<hmac>, HMAC-SHA256 over
+// requestId + expiry using GROK_WEBHOOK_SECRET. Any isolate can check it
+// without a shared map. A random token stored only in memory returned 401
+// when the bot called back on another isolate, because that isolate had never
+// seen the pending record. POST /api/reply still accepts the webhook secret
+// or X-Webhook-Signature-256. A visible pending record must match its stored
+// token; a visible ready reply means the token was already used. The token is
 // never returned by GET /api/reply.
 // ChatGPT Sites injects an empty env.ASSETS binding and no KV, so embedded
 // files from assets.mjs are served before that binding is consulted.
@@ -34,12 +40,12 @@ const MAX_REPLY_BYTES = 1_500_000;
 const MAX_TEXT_CHARS = 1000;
 const MAX_REPLY_TEXT_CHARS = 4000;
 const MAX_AUDIO_CHARS = 1_000_000;
-const REPLY_TTL_MS = 10 * 60 * 1000;
+export const REPLY_TTL_MS = 10 * 60 * 1000;
 const CACHE_ORIGIN = 'https://r1-grok-remote.cache';
 
 // Same public address as wrangler.jsonc vars.GROK_WEBHOOK_URL. Not a secret.
 export const DEFAULT_GROK_WEBHOOK_URL = 'https://api2.cursor.sh/automations/webhook/38167a34-0e89-5e0b-9dd7-00fffb82d3b2';
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 
 function corsHeaders(request) {
   const origin = request.headers.get('Origin');
@@ -168,12 +174,6 @@ function createRequestId() {
   return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function createReplyToken() {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
-}
-
 function callbackUrlFor(request) {
   return new URL('/api/reply', request.url).toString();
 }
@@ -191,11 +191,7 @@ function hexToBytes(hex) {
   return bytes;
 }
 
-async function verifyWebhookSignature(raw, header, secret) {
-  if (!header || !globalThis.crypto?.subtle) return false;
-  const token = String(header).trim().replace(/^sha256=/i, '');
-  const given = hexToBytes(token);
-  if (!given) return false;
+async function hmacBytes(secret, data) {
   const key = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(secret),
@@ -203,8 +199,46 @@ async function verifyWebhookSignature(raw, header, secret) {
     false,
     ['sign'],
   );
-  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw)));
+  const payload = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, payload));
+}
+
+function bytesToHex(bytes) {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+  return hex;
+}
+
+async function verifyWebhookSignature(raw, header, secret) {
+  if (!header || !globalThis.crypto?.subtle) return false;
+  const token = String(header).trim().replace(/^sha256=/i, '');
+  const given = hexToBytes(token);
+  if (!given) return false;
+  const mac = await hmacBytes(secret, raw);
   return safeEqualBytes(mac, given);
+}
+
+function replyMacMessage(requestId, expSec) {
+  return `v1.${requestId}.${expSec}`;
+}
+
+export async function mintReplyToken(secret, requestId, expMs = Date.now() + REPLY_TTL_MS) {
+  const expSec = Math.floor(expMs / 1000);
+  const mac = bytesToHex(await hmacBytes(secret, replyMacMessage(requestId, expSec)));
+  return `v1.${expSec.toString(16)}.${mac}`;
+}
+
+export async function verifyReplyToken(secret, requestId, token, now = Date.now()) {
+  if (!secret || typeof token !== 'string') return false;
+  const match = /^v1\.([0-9a-f]{1,16})\.([0-9a-f]{64})$/i.exec(token.trim());
+  if (!match) return false;
+  const expSec = Number.parseInt(match[1], 16);
+  if (!Number.isFinite(expSec)) return false;
+  const expMs = expSec * 1000;
+  if (expMs + 15_000 <= now) return false;
+  if (expMs > now + REPLY_TTL_MS + 120_000) return false;
+  const expected = bytesToHex(await hmacBytes(secret, replyMacMessage(requestId, expSec)));
+  return safeEqual(expected, match[2].toLowerCase());
 }
 
 function presentedTokenMatches(expected, presented) {
@@ -212,22 +246,45 @@ function presentedTokenMatches(expected, presented) {
   return safeEqual(presented, expected);
 }
 
-// True when id names a live pending record and Bearer or JSON replyToken
-// matches that record's one-time token. Both presentations are compared when
-// both are present.
-async function replyTokenAuthorizes(raw, bearer) {
+function cleanToken(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// Pending record on this store: only its saved token matches.
+// No record (other isolate, empty colo cache): the HMAC token is enough.
+// A ready reply means this id already consumed the one-time token.
+async function replyTokenAuthorizes(env, raw, bearer) {
   const body = parseJsonObject(raw);
   if (body.error) return false;
   const id = normalizeRequestId(body.value.id);
   if (!id) return false;
-  const record = await replyStore.get(id);
-  if (!record || record.status !== 'pending') return false;
-  const expected = record.replyToken;
-  if (typeof expected !== 'string' || expected.length === 0) return false;
-  const bodyToken = typeof body.value.replyToken === 'string' ? body.value.replyToken : '';
-  const bearerMatch = presentedTokenMatches(expected, bearer);
-  const bodyMatch = presentedTokenMatches(expected, bodyToken);
-  return bearerMatch || bodyMatch;
+  const bodyToken = cleanToken(body.value.replyToken);
+  const headerToken = cleanToken(bearer);
+  if (!bodyToken && !headerToken) return false;
+
+  let record = null;
+  try { record = await selectStore(env).get(id); } catch { record = null; }
+  if (record && record.status !== 'pending') return false;
+
+  const expected = record && record.status === 'pending' && typeof record.replyToken === 'string'
+    ? record.replyToken
+    : '';
+  if (expected) {
+    if (await storedTokenOk(env, id, expected, headerToken)) return true;
+    if (await storedTokenOk(env, id, expected, bodyToken)) return true;
+    return false;
+  }
+
+  if (!env.GROK_WEBHOOK_SECRET) return false;
+  if (headerToken && await verifyReplyToken(env.GROK_WEBHOOK_SECRET, id, headerToken)) return true;
+  if (bodyToken && await verifyReplyToken(env.GROK_WEBHOOK_SECRET, id, bodyToken)) return true;
+  return false;
+}
+
+async function storedTokenOk(env, id, expected, presented) {
+  if (!presentedTokenMatches(expected, presented)) return false;
+  if (!env.GROK_WEBHOOK_SECRET || !/^v1\./i.test(presented)) return true;
+  return verifyReplyToken(env.GROK_WEBHOOK_SECRET, id, presented);
 }
 
 async function authorizeReply(request, env, raw) {
@@ -237,7 +294,7 @@ async function authorizeReply(request, env, raw) {
     const signature = request.headers.get('X-Webhook-Signature-256');
     if (signature && await verifyWebhookSignature(raw, signature, env.GROK_WEBHOOK_SECRET)) return null;
   }
-  if (await replyTokenAuthorizes(raw, bearer)) return null;
+  if (await replyTokenAuthorizes(env, raw, bearer)) return null;
   if (!env.GROK_WEBHOOK_SECRET) return 'webhook_not_configured';
   return 'unauthorized';
 }
@@ -294,6 +351,13 @@ function cacheRequest(id) {
   return new Request(`${CACHE_ORIGIN}/reply/${encodeURIComponent(id)}`);
 }
 
+function normalizeStoredReply(reply, nowMs, ttlMs) {
+  const pending = reply?.status === 'pending';
+  const record = { ...reply, expiresAt: nowMs + ttlMs };
+  if (!pending) delete record.replyToken;
+  return record;
+}
+
 export function createReplyStore(options = {}) {
   const ttlMs = options.ttlMs ?? REPLY_TTL_MS;
   const now = options.now ?? (() => Date.now());
@@ -348,9 +412,8 @@ export function createReplyStore(options = {}) {
   }
 
   async function put(reply) {
-    const pending = reply?.status === 'pending';
-    const record = { ...reply, expiresAt: now() + ttlMs };
-    if (!pending) delete record.replyToken;
+    const record = normalizeStoredReply(reply, now(), ttlMs);
+    const pending = record.status === 'pending';
     if (pending) await forgetLatestIf(record.id);
     remember(record, !pending);
     try {
@@ -415,6 +478,171 @@ export function createReplyStore(options = {}) {
 
 export const replyStore = createReplyStore();
 
+const BUCKET_TTL_FLOOR_SEC = 60;
+const durableStores = new WeakMap();
+
+export async function handleBucketRequest(storage, request, now = () => Date.now()) {
+  const url = new URL(request.url);
+  const respond = (value, status = 200) => new Response(JSON.stringify(value), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+
+  if (url.pathname === '/put' && request.method === 'POST') {
+    let record;
+    try { record = await request.json(); } catch { return respond({ ok: false }, 400); }
+    if (!record || typeof record.id !== 'string') return respond({ ok: false }, 400);
+    const expiresAt = typeof record.expiresAt === 'number' ? record.expiresAt : now() + REPLY_TTL_MS;
+    const ttlSec = Math.max(BUCKET_TTL_FLOOR_SEC, Math.ceil((expiresAt - now()) / 1000));
+    await storage.put(`reply:${record.id}`, record, { expirationTtl: ttlSec });
+    if (record.status === 'pending') {
+      const latest = await storage.get('latest');
+      if (latest === record.id) await storage.delete('latest');
+    } else {
+      await storage.put('latest', record.id, { expirationTtl: ttlSec });
+    }
+    return respond({ ok: true });
+  }
+
+  if (url.pathname === '/get' && request.method === 'GET') {
+    const id = url.searchParams.get('id') || '';
+    const record = await storage.get(`reply:${id}`);
+    if (!record || typeof record.expiresAt !== 'number' || record.expiresAt <= now()) return respond(null);
+    return respond(record);
+  }
+
+  if (url.pathname === '/latest' && request.method === 'GET') {
+    const id = await storage.get('latest');
+    if (typeof id !== 'string' || !id) return respond(null);
+    const record = await storage.get(`reply:${id}`);
+    if (!record || record.status === 'pending' || typeof record.expiresAt !== 'number' || record.expiresAt <= now()) {
+      return respond(null);
+    }
+    return respond(record);
+  }
+
+  return respond({ ok: false }, 404);
+}
+
+export class ReplyBucket {
+  constructor(state) {
+    this.storage = state.storage;
+  }
+
+  fetch(request) {
+    return handleBucketRequest(this.storage, request);
+  }
+}
+
+export function createMemoryNamespace() {
+  const map = new Map();
+  const now = () => Date.now();
+  const storage = {
+    async get(key) {
+      const row = map.get(key);
+      if (!row) return undefined;
+      if (row.expiresAt <= now()) {
+        map.delete(key);
+        return undefined;
+      }
+      return row.value;
+    },
+    async put(key, value, opts = {}) {
+      const ttlSec = opts.expirationTtl ?? 600;
+      map.set(key, { value, expiresAt: now() + ttlSec * 1000 });
+    },
+    async delete(key) { map.delete(key); },
+  };
+  const bucket = {
+    fetch(input, init) {
+      const request = input instanceof Request ? input : new Request(input, init);
+      return handleBucketRequest(storage, request, now);
+    },
+  };
+  return {
+    idFromName() { return 'r1-grok-replies'; },
+    get() { return bucket; },
+  };
+}
+
+function hasReplyBucket(env) {
+  return Boolean(env && env.REPLIES && typeof env.REPLIES.idFromName === 'function' && typeof env.REPLIES.get === 'function');
+}
+
+export function createDurableReplyStore(namespace) {
+  let stub;
+  const bucket = () => {
+    if (!stub) stub = namespace.get(namespace.idFromName('r1-grok-replies'));
+    return stub;
+  };
+  async function read(path) {
+    const res = await bucket().fetch(`https://reply-bucket.internal${path}`);
+    if (!res.ok) return null;
+    return res.json();
+  }
+  return {
+    async put(reply) {
+      const record = normalizeStoredReply(reply, Date.now(), REPLY_TTL_MS);
+      const res = await bucket().fetch('https://reply-bucket.internal/put', {
+        method: 'POST',
+        body: JSON.stringify(record),
+      });
+      if (!res.ok) throw new Error('reply_bucket_put_failed');
+      return record;
+    },
+    async get(id) {
+      const record = await read(`/get?id=${encodeURIComponent(id)}`);
+      return record || null;
+    },
+    async getLatest() {
+      const record = await read('/latest');
+      return record || null;
+    },
+    forgetMemory() {},
+  };
+}
+
+function selectStore(env) {
+  if (env && env.REPLY_STORE && typeof env.REPLY_STORE.put === 'function' && typeof env.REPLY_STORE.get === 'function') {
+    return env.REPLY_STORE;
+  }
+  if (hasReplyBucket(env)) {
+    let store = durableStores.get(env.REPLIES);
+    if (!store) {
+      store = createDurableReplyStore(env.REPLIES);
+      durableStores.set(env.REPLIES, store);
+    }
+    return store;
+  }
+  return replyStore;
+}
+
+async function putReply(env, reply) {
+  const store = selectStore(env);
+  try {
+    return await store.put(reply);
+  } catch {
+    if (store !== replyStore) return replyStore.put(reply);
+    throw new Error('reply_store_failed');
+  }
+}
+
+async function readReply(env, id, latest) {
+  const store = selectStore(env);
+  const pull = target => (id ? target.get(id) : latest ? target.getLatest() : null);
+  let record = null;
+  try {
+    record = await pull(store);
+  } catch {
+    record = null;
+  }
+  if (store !== replyStore && (!record || record.status === 'pending')) {
+    const local = await pull(replyStore);
+    if (local && local.status !== 'pending') record = local;
+  }
+  return record;
+}
+
 async function handleTrigger(request, env) {
   if (!env.GROK_WEBHOOK_SECRET) return json(request, { ok: false, error: 'webhook_not_configured' }, 500);
   if (!env.GROK_WEBHOOK_URL) return json(request, { ok: false, error: 'webhook_url_missing' }, 500);
@@ -439,10 +667,11 @@ async function handleTrigger(request, env) {
   if (action === 'ping') return json(request, { ok: true, status: 200, action, forwarded: false });
 
   const requestId = normalizeRequestId(body.value.requestId) || createRequestId();
-  const replyToken = createReplyToken();
+  const replyToken = await mintReplyToken(env.GROK_WEBHOOK_SECRET, requestId, Date.now() + REPLY_TTL_MS);
   const sentAt = new Date().toISOString();
-  // Store before the webhook call so a fast callback can still match the token.
-  await replyStore.put({
+  // Store before the webhook call so a fast callback on this same store still
+  // matches the saved token. A different isolate can verify the HMAC alone.
+  await putReply(env, {
     id: requestId,
     status: 'pending',
     replyToken,
@@ -516,7 +745,7 @@ async function handleReplyPost(request, env) {
   };
   if (audioBase64) reply.audioBase64 = audioBase64;
   if (audioMime) reply.audioMime = audioMime;
-  await replyStore.put(reply);
+  await putReply(env, reply);
   return json(request, { ok: true, id });
 }
 
@@ -527,7 +756,7 @@ async function handleReplyGet(request, env) {
   const latest = url.searchParams.get('latest') === '1';
   const id = normalizeRequestId(url.searchParams.get('id') || '');
   if (!latest && !id) return json(request, { ok: false, error: 'missing_id' }, 400);
-  const record = id ? await replyStore.get(id) : await replyStore.getLatest();
+  const record = await readReply(env, id, latest);
   if (!record || record.status === 'pending') return json(request, { ok: true, status: 'pending' });
   return json(request, { ok: true, status: 'ready', reply: publicReply(record) });
 }

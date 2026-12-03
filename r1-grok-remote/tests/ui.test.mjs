@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { SPEAKERS, SPEAKER_KEYS, resolveSpeaker, avatarSvg } from '../dist/speakers.mjs';
+import { GROK_MARK_PATH, SPEAKERS, SPEAKER_KEYS, resolveSpeaker, avatarSvg, grokMarkSvg } from '../dist/speakers.mjs';
 
 const read = name => readFile(new URL('../dist/' + name, import.meta.url), 'utf8');
 
@@ -34,8 +34,20 @@ test('voice screen drops briefing and listing buttons', async () => {
   assert.match(app, /\/api\/reply\?id=/);
   assert.match(app, /action: 'voice'/);
   assert.match(app, /audioBase64/);
+  assert.match(app, /avatarSvg\(key\)/);
+  assert.match(app, /speakerBadge/);
   assert.match(app, /speechSynthesis/);
   assert.match(app, /ko-KR/);
+  assert.ok(html.includes(GROK_MARK_PATH));
+  assert.equal(html.split(GROK_MARK_PATH).length - 1, 2);
+  assert.equal(html.includes('<ellipse'), false);
+  assert.equal(html.includes('#9a2c00'), false);
+  assert.match(html, /id="speakerName"/);
+  assert.match(html, /id="speakerBadge"/);
+  assert.match(css, /\.avatar/);
+  const speakers = await read('speakers.mjs');
+  assert.ok(speakers.includes(GROK_MARK_PATH));
+  assert.equal(speakers.includes('<ellipse'), false);
   assert.match(app, /PluginMessageHandler/);
   assert.match(app, /wantsR1Response: true/);
   assert.match(app, /unlockAudio/);
@@ -43,31 +55,35 @@ test('voice screen drops briefing and listing buttons', async () => {
   assert.equal(app.includes("action: 'check'"), false);
 });
 
-test('speaker avatars match keys and Korean names', () => {
+test('speaker names stay and every avatar is the Grok mark', () => {
   const expected = [
-    ['leader', '팀장 강록', '#3ec7e8'],
-    ['dev', '개발자 강록', '#3ddc97'],
-    ['secretary', '비서 강록', '#7d8cff'],
-    ['video', '영상전문가 강록', '#b07bff'],
-    ['musician', '뮤지션 강록', '#e2b657'],
-    ['jupjup', '줍줍 강록', '#d6de4a'],
-    ['shopping', '쇼핑 강록', '#ff8a3d'],
-    ['team', '팀강록', '#FE5000'],
+    ['leader', '팀장 강록', '#3ec7e8', '리더'],
+    ['dev', '개발자 강록', '#3ddc97', '코드'],
+    ['secretary', '비서 강록', '#7d8cff', '일정'],
+    ['video', '영상전문가 강록', '#b07bff', '영상'],
+    ['musician', '뮤지션 강록', '#e2b657', '음악'],
+    ['jupjup', '줍줍 강록', '#d6de4a', '찾기'],
+    ['shopping', '쇼핑 강록', '#ff8a3d', '쇼핑'],
+    ['team', '팀강록', '#FE5000', '팀'],
   ];
   assert.deepEqual(SPEAKER_KEYS, expected.map(([key]) => key));
-  const svgs = new Set();
-  for (const [key, name, color] of expected) {
+  const mark = grokMarkSvg();
+  assert.match(mark, /<svg/);
+  assert.match(mark, /<\/svg>/);
+  assert.ok(mark.includes(GROK_MARK_PATH));
+  assert.equal(mark.includes('<ellipse'), false);
+  assert.equal(mark.includes('<circle'), false);
+  assert.match(mark, /fill="#f5f5f6"/);
+  assert.match(mark, /fill="#101012"/);
+  for (const [key, name, color, badge] of expected) {
     assert.equal(SPEAKERS[key].name, name);
     assert.equal(SPEAKERS[key].color, color);
+    assert.equal(SPEAKERS[key].badge, badge);
     assert.equal(resolveSpeaker(key), key);
     assert.equal(resolveSpeaker(name), key);
     assert.equal(resolveSpeaker(name.replace(/\s+/g, '')), key);
-    const svg = avatarSvg(key);
-    assert.match(svg, /<svg/);
-    assert.match(svg, /<\/svg>/);
-    svgs.add(svg);
+    assert.equal(avatarSvg(key), mark);
   }
-  assert.equal(svgs.size, expected.length);
   assert.equal(resolveSpeaker('team', '개발자 강록'), 'dev');
   assert.equal(resolveSpeaker('팀강록', '뮤지션 강록'), 'musician');
   assert.equal(resolveSpeaker('오늘 영상전문가 강록입니다'), 'video');
