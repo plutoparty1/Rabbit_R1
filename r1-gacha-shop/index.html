@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#FFF7FA">
+  <meta name="viewport" content="width=240, height=282, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>일본 가챠샵 시뮬레이터 · R1</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="r1-app" class="r1-screen" role="application" aria-label="일본 가챠샵 시뮬레이터">
+    <header class="top-bar">
+      <div class="balance-pill" id="balance-display" title="보유 엔화">¥10,000</div>
+      <div class="top-actions">
+        <button id="btn-daily" class="top-btn daily-btn" type="button" title="일일 보너스 ¥5,000">+5천</button>
+        <button id="btn-dex" class="top-btn dex-btn" type="button" title="도감">도감</button>
+        <button id="btn-mute" class="top-btn icon-btn" type="button" aria-label="소리 켜기/끄기">🔊</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-shop" class="view active">
+      <div class="machine-nav">
+        <button id="btn-prev" class="nav-arrow" type="button" aria-label="이전 머신">◀</button>
+        <div class="machine-counter">
+          <span id="shop-index" class="idx-badge">1/10</span>
+          <span id="shop-theme" class="theme-name">스누피</span>
+        </div>
+        <button id="btn-next" class="nav-arrow" type="button" aria-label="다음 머신">▶</button>
+      </div>
+
+      <div class="machine-stage">
+        <div class="pop-frame" id="pop-frame">
+          <img id="shop-main-img" class="pop-img" src="assets/snoopy/main.jpg" alt="가챠 머신 POP">
+          <span id="shop-price-tag" class="price-tag">¥400</span>
+          <span id="shop-coll-tag" class="coll-tag">0/4</span>
+        </div>
+      </div>
+
+      <div class="machine-info">
+        <div id="shop-name-ko" class="series-ko">PEANUTS 미니어처 패키지 참</div>
+        <div id="shop-name-ja" class="series-ja">PEANUTS ミニチュアパッケージチャーム</div>
+      </div>
+
+      <div class="shop-footer">
+        <button id="btn-odds" class="btn-secondary" type="button">확률표</button>
+        <button id="btn-pull-start" class="btn-primary" type="button">돌리기 ¥400</button>
+      </div>
+    </main>
+
+    <section id="view-pull" class="view">
+      <div class="pull-header">
+        <span id="pull-machine-label" class="pull-label">스누피 · ¥400</span>
+        <button id="btn-pull-cancel" class="mini-close" type="button">취소</button>
+      </div>
+
+      <div class="handle-area">
+        <div class="crank-hint" id="crank-hint">휠을 굴리거나 핸들을 탭!</div>
+        <button id="gacha-handle" class="gacha-handle" type="button" aria-label="가챠 핸들 돌리기">
+          <span class="handle-bar"></span>
+          <span class="handle-center"></span>
+        </button>
+        <div class="crank-dots" id="crank-dots">
+          <span class="dot"></span>
+          <span class="dot"></span>
+          <span class="dot"></span>
+          <span class="dot"></span>
+        </div>
+      </div>
+
+      <div class="capsule-tray">
+        <div id="capsule-anim" class="capsule hidden">
+          <div class="cap-top"></div>
+          <div class="cap-bot"></div>
+        </div>
+        <div id="tray-text" class="tray-text">4번 드르륵 돌리면 캡슐 낙하!</div>
+      </div>
+    </section>
+
+    <section id="view-result" class="view">
+      <div class="result-top">
+        <span id="res-rarity" class="rarity-badge rarity-N">N</span>
+        <span id="res-status" class="status-badge new">NEW!</span>
+        <span id="res-rate" class="rate-pill">34%</span>
+      </div>
+
+      <div class="result-card">
+        <img id="res-img" class="result-img" src="" alt="획득 아이템">
+      </div>
+
+      <div class="result-meta">
+        <div id="res-name-ko" class="res-ko">스누피</div>
+        <div id="res-sub" class="res-sub">スヌーピー · 보유 x1</div>
+      </div>
+
+      <div id="res-actions-new" class="result-actions">
+        <button id="btn-res-back" class="btn-secondary" type="button">머신으로</button>
+        <button id="btn-res-again" class="btn-primary" type="button">한번 더</button>
+      </div>
+
+      <div id="res-actions-dup" class="result-actions hidden">
+        <button id="btn-res-sell" class="btn-sell" type="button">반값 판매 +¥200</button>
+        <button id="btn-res-keep" class="btn-secondary" type="button">보관하기</button>
+      </div>
+    </section>
+
+    <section id="view-dex" class="view">
+      <div class="dex-header">
+        <div class="dex-title-wrap">
+          <span class="dex-title">가챠 도감</span>
+          <span id="dex-total" class="dex-total">0/53 (0%)</span>
+        </div>
+        <button id="btn-dex-close" class="mini-close" type="button">닫기</button>
+      </div>
+
+      <div class="dex-machine-bar">
+        <button id="btn-dex-prev" class="nav-arrow sm" type="button" aria-label="이전 머신 도감">◀</button>
+        <div class="dex-machine-name">
+          <span id="dex-m-title">1. 스누피</span>
+          <span id="dex-m-count" class="dex-m-count">0/4</span>
+        </div>
+        <button id="btn-dex-next" class="nav-arrow sm" type="button" aria-label="다음 머신 도감">▶</button>
+      </div>
+
+      <div id="dex-grid" class="dex-grid"></div>
+    </section>
+
+    <div id="modal-item" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-box item-modal-box">
+        <div class="modal-head">
+          <span id="item-modal-rarity" class="rarity-badge rarity-N">N</span>
+          <span id="item-modal-own" class="own-pill">보유 x1</span>
+          <button id="btn-item-close" class="mini-close" type="button">닫기</button>
+        </div>
+        <div class="item-modal-img-wrap">
+          <img id="item-modal-img" class="item-modal-img" src="" alt="">
+        </div>
+        <div id="item-modal-ko" class="item-modal-ko"></div>
+        <div id="item-modal-ja" class="item-modal-ja"></div>
+        <div id="item-modal-rate" class="item-modal-rate"></div>
+        <button id="btn-item-sell" class="btn-sell full hidden" type="button">중복 1개 반값 판매 +¥200</button>
+      </div>
+    </div>
+
+    <div id="modal-odds" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-box odds-modal-box">
+        <div class="modal-head">
+          <span id="odds-title" class="odds-title">배출 확률표</span>
+          <button id="btn-odds-close" class="mini-close" type="button">닫기</button>
+        </div>
+        <div id="odds-list" class="odds-list"></div>
+        <div id="odds-footer" class="odds-footer">합계 100.0% · 1회 ¥400</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="data/machines.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
