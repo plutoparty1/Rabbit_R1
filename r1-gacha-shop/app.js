@@ -373,8 +373,10 @@
       card.type = "button";
       card.className = "dex-card" + (owned ? "" : " locked");
       card.innerHTML =
-        "<span class=\"dex-rar rarity-" + it.rarity + "\">" + it.rarity + "</span>" +
-        (owned ? "<span class=\"dex-qty\">x" + qty + "</span>" : "") +
+        "<div class=\"dex-card-head\">" +
+          "<span class=\"dex-rar rarity-" + it.rarity + "\">" + it.rarity + "</span>" +
+          (owned ? "<span class=\"dex-qty\">x" + qty + "</span>" : "<span class=\"dex-qty dex-qty-empty\" aria-hidden=\"true\"></span>") +
+        "</div>" +
         "<div class=\"dex-card-img-wrap\">" +
           "<img class=\"dex-card-img\" src=\"" + it.img + "\" alt=\"" + (owned ? it.nameKo : "미획득") + "\">" +
           (owned ? "" : "<span class=\"dex-lock-mark\">?</span>") +
